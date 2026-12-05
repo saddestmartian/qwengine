@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "text/prompt_lookup.h"
 
@@ -102,8 +103,14 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   };
 
   if (mode_ == SpeculationMode::DFlash) {
-    SpecDecision d{kmtp > 0 ? SpecSource::Mtp : SpecSource::None, kmtp,
-                   kmtp > 0 ? value(SpecSource::Mtp, kmtp) : 1.0 / step_latency(1)};
+    // qwengine-fast: QWENGINE_SPEC_MAX_DRAFTS caps the drafts verified per round (width = cap + 1).
+    static const int draft_cap = [] {
+      const char* e = std::getenv("QWENGINE_SPEC_MAX_DRAFTS");
+      return e != nullptr ? std::max(1, std::atoi(e)) : 1 << 30;
+    }();
+    const int kd = std::min(kmtp, draft_cap);
+    SpecDecision d{kd > 0 ? SpecSource::Mtp : SpecSource::None, kd,
+                   kd > 0 ? value(SpecSource::Mtp, kd) : 1.0 / step_latency(1)};
     ++stats_[size_t(d.source)].decisions;
     return d;
   }
