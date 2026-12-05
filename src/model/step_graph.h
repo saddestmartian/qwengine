@@ -25,6 +25,8 @@ struct StepResult {
   int32_t accepted = 0;  // accepted drafts
   int32_t mtp_drafts[kStepMaxTokens] = {};
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
+  float mtp_conf[kStepMaxTokens] = {};  // qwengine-fast: q of each draft (DFlash/DMTP), else 0
+  float mtp_conf_expected[kStepMaxTokens] = {};  // qwengine-fast: sum_x q(x)^2 of each proposal
   float target_gap[kStepMaxTokens] = {};  // populated only with logit diagnostics enabled
   double seconds = 0;    // launch -> outputs available
   double gpu_seconds = 0;  // graph on the GPU (QWENGINE_ABLATE bit 16 only)

@@ -91,7 +91,9 @@ double SpeculationController::expected_value(SpecSource source, int k, double lo
 }
 
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
-                                           float lookup_token_prob, int lookup_window) {
+                                           float lookup_token_prob, int lookup_window,
+                                           std::span<const float> mtp_conf,
+                                           std::span<const float> mtp_conf_expected) {
   const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
                        mode_ == SpeculationMode::DFlash;
   const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
@@ -108,7 +110,29 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
       const char* e = std::getenv("QWENGINE_SPEC_MAX_DRAFTS");
       return e != nullptr ? std::max(1, std::atoi(e)) : 1 << 30;
     }();
-    const int kd = std::min(kmtp, draft_cap);
+    int kd = std::min(kmtp, draft_cap);
+    // qwengine-fast: QWENGINE_SPEC_CONF="tau/kmin" verifies draft j only while
+    // prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau (at least kmin drafts). Unset = full width.
+    // Slot j's decision must not use its own draft d_j: a rule on q_j(d_j) itself skews the
+    // output toward drafts the proposal favours (exact enumeration: up to 0.25 off); this one
+    // depends only on what is fixed before d_j is drawn, so the output distribution is exact.
+    static const std::pair<double, int> conf_rule = [] {
+      const char* e = std::getenv("QWENGINE_SPEC_CONF");
+      if (e == nullptr || e[0] == '\0') return std::pair<double, int>{0.0, 0};
+      char* end = nullptr;
+      const double tau = std::strtod(e, &end);
+      const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
+      return std::pair<double, int>{tau, std::max(1, kmin)};
+    }();
+    if (conf_rule.first > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
+      double run = 1.0;
+      int k = 0;
+      while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= conf_rule.first) {
+        run *= double(mtp_conf[size_t(k)]);
+        ++k;
+      }
+      kd = std::min(kd, std::max(k, conf_rule.second));
+    }
     SpecDecision d{kd > 0 ? SpecSource::Mtp : SpecSource::None, kd,
                    kd > 0 ? value(SpecSource::Mtp, kd) : 1.0 / step_latency(1)};
     ++stats_[size_t(d.source)].decisions;
