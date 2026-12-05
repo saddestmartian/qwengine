@@ -60,6 +60,14 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     if (dflash_ && !rt_.has_dflash() && !rt_.has_dmtp()) {
         throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2 or DMTP");
     }
+    if (const char* e = std::getenv("QWENGINE_ABLATE")) {
+        ablate_ = std::atoi(e);
+        if (ablate_ != 0) spdlog::warn("QWENGINE_ABLATE={}: diagnostic round, outputs are invalid", ablate_);
+        if (ablate_ & kAblateGpuTime) {
+            CUDA_CHECK(cudaEventCreate(&gpu_t0_));
+            CUDA_CHECK(cudaEventCreate(&gpu_t1_));
+        }
+    }
     const DevLayout l = dev_layout();
     dev_              = DeviceBuffer(l.total);
     dev_.fill(0);
@@ -256,15 +264,21 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
         // draft pass while leaving 42 SMs immediately available on RTX 5090.
         constexpr int32_t kBackgroundFoldCtas = 128;
-        const bool overlap_fold               = draft || dflash_;
+        const bool overlap_fold               = (draft || dflash_) && !(ablate_ & kAblateSerialFold);
         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? kBackgroundFoldCtas : 0);
-        k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
+        if (!(ablate_ & kAblateSkipFold)) {
+            k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
+                        bg ? kBackgroundFoldCtas : 0);
+            k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
+        }
     }
     if (dmtp_) {
-        fwd.dmtp_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
-        if (draft) enqueue_dmtp(T, ws.X, &in_dev_->positions[0], &out_dev_->licensed_count, s);
+        if (!(ablate_ & kAblateSkipMaterialize)) {
+            fwd.dmtp_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
+        }
+        if (draft && !(ablate_ & kAblateSkipDraft)) {
+            enqueue_dmtp(T, ws.X, &in_dev_->positions[0], &out_dev_->licensed_count, s);
+        }
     } else if (dflash_) {
         fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
         if (draft) {
@@ -390,15 +404,24 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    const auto t_gathered = std::chrono::steady_clock::now();
+    if (gpu_t0_) CUDA_CHECK(cudaEventRecord(gpu_t0_, s));
     if (graph) {
         graphs_[std::size_t(T)]->launch(s);
     } else {
         enqueue_step(T, s, draft);
     }
+    if (gpu_t1_) CUDA_CHECK(cudaEventRecord(gpu_t1_, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r = finish(secs, draft);
+    if (gpu_t1_) {
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, gpu_t0_, gpu_t1_));
+        r.gpu_seconds = double(ms) * 1e-3;
+        r.host_prep_seconds = std::chrono::duration<double>(t_gathered - t0).count();
+    }
     int32_t processed[kStepMaxTokens];
     processed[0] = anchor;
     for (int32_t j = 0; j < r.accepted; ++j) processed[j + 1] = r.licensed[j];

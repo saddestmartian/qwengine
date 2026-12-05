@@ -18,8 +18,10 @@
 #include "core/model_dims.h"
 #include "core/safetensors.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -81,7 +83,15 @@ private:
     // Copies every shard into one anonymous buffer (8 reader threads) and drops their page cache.
     void load_resident(const std::vector<std::pair<const SafetensorsFile*, std::uint64_t>>& sources);
 
+    // qwengine-fast: under WSL the host trims the VM's working set, and a trimmed table page costs
+    // a soft fault (~7 us) on the next lookup. This thread touches every page of the resident table
+    // once per period so it stays in the working set. On by default under WSL (1000 ms);
+    // QWENGINE_PLE_WARM_MS overrides (0 = off).
+    void warm_loop(const std::uint8_t* base, std::size_t bytes, int period_ms);
+
     PleParams params_{};
+    std::atomic<bool> warm_stop_{false};
+    std::thread warm_;
     std::vector<MappedFile> mappings_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
     std::uint64_t lookups_ = 0;

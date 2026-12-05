@@ -27,6 +27,8 @@ struct StepResult {
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
   float target_gap[kStepMaxTokens] = {};  // populated only with logit diagnostics enabled
   double seconds = 0;    // launch -> outputs available
+  double gpu_seconds = 0;  // graph on the GPU (QWENGINE_ABLATE bit 16 only)
+  double host_prep_seconds = 0;  // PLE gather before launch (QWENGINE_ABLATE bit 16 only)
   [[nodiscard]] std::span<const int32_t> tokens() const { return {licensed, std::size_t(count)}; }
 };
 
@@ -76,6 +78,15 @@ class StepRunner {
   bool dmtp_;  // dflash_ with a DMTP checkpoint: MTP head T1 + HC block drafts
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
+  // Diagnostic only (qwengine-profile round decomposition; outputs are wrong when set):
+  // QWENGINE_ABLATE bitmask read at construction.
+  static constexpr int kAblateSkipDraft       = 1;
+  static constexpr int kAblateSkipMaterialize = 2;
+  static constexpr int kAblateSerialFold      = 4;
+  static constexpr int kAblateSkipFold        = 8;
+  static constexpr int kAblateGpuTime         = 16;  // outputs stay valid
+  int ablate_ = 0;
+  cudaEvent_t gpu_t0_ = nullptr, gpu_t1_ = nullptr;
   DeviceBuffer dev_;
   MappedHostBuffer host_;  // StepInDev, then StepOutDev
   StepInDev* in_dev_ = nullptr;

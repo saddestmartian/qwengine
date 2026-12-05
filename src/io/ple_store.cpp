@@ -1,9 +1,14 @@
 #include "io/ple_store.h"
 
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -174,9 +179,52 @@ void PleStore::load_resident(
     for (auto& t : threads) t.join();
     if (failure) std::rethrow_exception(failure);
     for (std::size_t s = 0; s < sources.size(); ++s) shard_base_[s] = base + s * shard_bytes;
+    // Default on under WSL (the host trims the VM's working set); off elsewhere.
+    int period_ms = 0;
+    if (std::ifstream version("/proc/version"); version) {
+        std::string line;
+        std::getline(version, line);
+        if (line.find("microsoft") != std::string::npos || line.find("WSL") != std::string::npos) {
+            period_ms = 1000;
+        }
+    }
+    if (const char* e = std::getenv("QWENGINE_PLE_WARM_MS")) period_ms = std::atoi(e);
+    if (period_ms > 0) {
+        warm_ = std::thread([this, base, total, period_ms] { warm_loop(base, total, period_ms); });
+    }
+}
+
+void PleStore::warm_loop(const std::uint8_t* base, std::size_t bytes, int period_ms) {
+    constexpr std::size_t kPage = 4096;
+    bool first = true;
+    while (!warm_stop_.load(std::memory_order_relaxed)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::uint8_t sink = 0;
+        for (std::size_t off = 0; off < bytes; off += kPage) {
+            sink ^= *static_cast<const volatile std::uint8_t*>(base + off);
+            if ((off & ((std::size_t(1) << 30) - 1)) == 0 && warm_stop_.load(std::memory_order_relaxed)) return;
+        }
+        asm volatile("" : : "r"(sink));
+        const auto spent = std::chrono::steady_clock::now() - t0;
+        if (first) {
+            spdlog::info("PleStore: warm sweep of {:.2f} GiB took {:.0f} ms (period {} ms)",
+                         double(bytes) / (1 << 30),
+                         std::chrono::duration<double, std::milli>(spent).count(), period_ms);
+            first = false;
+        }
+        const auto wait = std::chrono::milliseconds(period_ms) - spent;
+        for (auto left = wait; left > std::chrono::milliseconds(0) &&
+                               !warm_stop_.load(std::memory_order_relaxed);
+             left -= std::chrono::milliseconds(50)) {
+            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                left, std::chrono::milliseconds(50)));
+        }
+    }
 }
 
 PleStore::~PleStore() {
+    warm_stop_.store(true);
+    if (warm_.joinable()) warm_.join();
     for (const auto& m : mappings_) {
         if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
     }

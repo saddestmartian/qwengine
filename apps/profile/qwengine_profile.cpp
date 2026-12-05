@@ -19,6 +19,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -440,6 +442,229 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
               << std::setprecision(1) << (1e6 / total) << " steps/s)\n";
 }
 
+// qwengine-fast: graphed leave-one-out breakdown of one verify pass (no draft). Each stage group
+// is timed as (full graph) - (graph without the group), and alone (graph of only the group), so
+// launch gaps and per-stage syncs do not inflate the figures. Outputs are wrong by design.
+enum VerifyGroup : int {
+    kGEmbed, kGPle, kGAttnGrDown, kGAttnGrUp, kGGdnQkvz, kGGdnAb, kGGdnCore, kGGdnOut, kGQsaQkvIdx,
+    kGQsaRopePrep, kGQsaScore, kGQsaAttn, kGQsaO, kGMlpGrDown, kGMlpGrUp, kGRouter, kGRoute,
+    kGShared, kGMoeUp, kGMoeDown, kGHead, kGCount
+};
+const char* const kGroupNames[kGCount] = {
+    "embed", "ple", "attn_gr_down", "attn_gr_up", "gdn_qkvz", "gdn_ab", "gdn_conv_rec_norm",
+    "gdn_out", "qsa_qkv_idx", "qsa_rope_kv_idxprep", "qsa_idx_score_topk", "qsa_attention",
+    "qsa_o", "mlp_gr_down", "mlp_gr_up", "router", "moe_route", "moe_shared", "moe_up",
+    "moe_down", "final_mixer+lm_head"};
+
+void profile_verify_leave_one_out(ModelRuntime& rt, int32_t T, int trials) {
+    cudaStream_t s  = rt.stream();
+    Workspace& ws   = rt.ws();
+    ModelState& st  = rt.state();
+    Forward& fwd    = rt.forward();
+    const auto& wts = rt.weights();
+
+    std::vector<int32_t> h_toks(T), h_pos(T);
+    for (int32_t i = 0; i < T; ++i) h_toks[std::size_t(i)] = profile_token(i);
+    for (int32_t i = 0; i < T; ++i) h_pos[std::size_t(i)] = rt.position() + i;
+    CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+    rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    StepIo io;
+    io.T         = T;
+    io.tokens    = ws.tokens;
+    io.positions = ws.positions;
+    io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+
+    auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k}; };
+    auto bf16 = [](const Bf16Weight& w) -> k::Bf16Weight { return {w.data, w.n, w.k}; };
+    auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
+        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
+    };
+    auto dense_bf16 = [&](const __nv_bfloat16* x, const Bf16Weight& w, const k::LinearEpilogueParams& ep) {
+        k::linear_bf16(x, T, bf16(w), ep, fwd.context().cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+    };
+
+    // The profiler's serial sequence of one verify pass; `keep(g)` selects the stage groups.
+    auto sequence = [&](auto keep) {
+        if (keep(kGEmbed)) fwd.embed(io, s);
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            const LayerWeights& L = wts.layer(l);
+            if (l == dims::kPleLayer && keep(kGPle)) {
+                const PleWeights& pw = wts.ple();
+                k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                dense_fp8(ws.E, pw.key, k::linear_store_bf16(ws.K));
+                dense_fp8(ws.E, pw.value, k::linear_store_bf16(ws.V));
+                const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data, pw.conv.data};
+                k::ple_mix(ws.X, ws.K, ws.V, mw, st.ple_conv_state(), ws.c_record, T,
+                           io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
+            }
+            if (keep(kGAttnGrDown))
+                k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
+                                L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+            if (keep(kGAttnGrUp)) dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+            if (L.qsa) {
+                const QsaWeights& qw = L.attn;
+                const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
+                if (keep(kGQsaQkvIdx)) {
+                    dense_fp8(ws.mix, qw.qkv, k::linear_store_bf16(ws.qkv));
+                    dense_bf16(ws.mix, qw.idx_qk, k::linear_store_bf16(ws.idx));
+                }
+                if (keep(kGQsaRopePrep)) {
+                    k::qsa_qk_norm_rope_kv_append(qst.kv, ws.qkv, qw.q_norm.data, qw.k_norm.data,
+                                                  io.positions, T, ws.q, ws.k, s);
+                    k::indexer_prepare(ws.idx, io.positions, T, qw.idx_q_norm.data, qw.idx_k_norm.data,
+                                       qst.ring, qst.block_keys, ws.q_idx, s);
+                }
+                if (keep(kGQsaScore))
+                    k::indexer_score_topk(ws.q_idx, qst.block_keys, io.positions, T, st.max_blocks(),
+                                          ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s);
+                if (keep(kGQsaAttn))
+                    k::qsa_attention(qst.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T,
+                                     ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+                if (keep(kGQsaO)) dense_fp8(ws.attn, qw.o, k::linear_gr_write(ws.X, ws.inj));
+            } else {
+                const GdnWeights& gw = L.gdn;
+                const int32_t gi = dims::gdn_index(l);
+                if (keep(kGGdnQkvz)) dense_fp8(ws.mix, gw.qkvz, k::linear_store_bf16(ws.qkvz));
+                if (keep(kGGdnAb)) dense_bf16(ws.mix, gw.ab, k::linear_store_f32(ws.ab));
+                if (keep(kGGdnCore)) {
+                    if (T == 1) {
+                        k::gdn_conv_decode(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out, s);
+                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
+                        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), ws.core, s);
+                    } else {
+                        k::gdn_conv_record(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.conv_out, s);
+                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
+                        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core, s);
+                    }
+                    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, gw.norm.data, ws.normed, T, s);
+                }
+                if (keep(kGGdnOut)) dense_fp8(ws.normed, gw.out, k::linear_gr_write(ws.X, ws.inj));
+            }
+            if (keep(kGMlpGrDown))
+                k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
+                                L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+            if (keep(kGMlpGrUp)) dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+            if (keep(kGRouter)) dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
+            if (keep(kGRoute))
+                k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+            if (keep(kGShared)) {
+                dense_fp8(ws.mix, L.moe.shared_gate_up, k::linear_swiglu(ws.shared_h));
+                dense_fp8(ws.shared_h, L.moe.shared_down,
+                          k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows));
+            }
+            if (keep(kGMoeUp))
+                k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act, true, s);
+            if (keep(kGMoeDown))
+                k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
+                                           L.experts, ws.y_shared, ws.inj, ws.X, true, s);
+        }
+        if (keep(kGHead)) {
+            fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
+            fwd.lm_head(ws.mix, T, ws.logits, s);
+        }
+    };
+
+    // Expert union per layer (bytes the experts stage must read), from one ungraphed pass.
+    double expert_union = 0.0;
+    {
+        std::vector<int32_t> idx(std::size_t(T) * 8);
+        fwd.embed(io, s);
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            fwd.layer(l, io, s);
+            CUDA_CHECK(cudaMemcpyAsync(idx.data(), ws.moe_decode.idx, idx.size() * 4, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            std::vector<int32_t> u(idx);
+            std::sort(u.begin(), u.end());
+            expert_union += double(std::unique(u.begin(), u.end()) - u.begin());
+        }
+    }
+    constexpr double kExpertBytes = 18.12e9 / (40.0 * 256.0);
+    double gb[kGCount] = {};
+    auto fb = [](const Fp8Weight& w) { return double(w.n) * w.k; };
+    auto bb = [](const Bf16Weight& w) { return 2.0 * w.n * w.k; };
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        const LayerWeights& L = wts.layer(l);
+        gb[kGAttnGrDown] += fb(L.attn_gr.down);
+        gb[kGAttnGrUp] += fb(L.attn_gr.up);
+        gb[kGMlpGrDown] += fb(L.mlp_gr.down);
+        gb[kGMlpGrUp] += fb(L.mlp_gr.up);
+        gb[kGRouter] += bb(L.moe.router);
+        gb[kGShared] += fb(L.moe.shared_gate_up) + fb(L.moe.shared_down);
+        if (L.qsa) {
+            gb[kGQsaQkvIdx] += fb(L.attn.qkv) + bb(L.attn.idx_qk);
+            gb[kGQsaO] += fb(L.attn.o);
+        } else {
+            gb[kGGdnQkvz] += fb(L.gdn.qkvz);
+            gb[kGGdnAb] += bb(L.gdn.ab);
+            gb[kGGdnOut] += fb(L.gdn.out);
+        }
+    }
+    gb[kGPle] = fb(wts.ple().key) + fb(wts.ple().value);
+    gb[kGMoeUp] = expert_union * kExpertBytes * (2.0 / 3.0);
+    gb[kGMoeDown] = expert_union * kExpertBytes * (1.0 / 3.0);
+    gb[kGHead] = 0.51e9;
+
+    Timer timer;
+    auto time_graph = [&](auto keep) {
+        DecodeGraphDefinition def;
+        def.capture(s, [&] { sequence(keep); });
+        DecodeGraphExecutable exe;
+        exe.instantiate(def);
+        exe.upload(s);
+        for (int w = 0; w < 5; ++w) exe.launch(s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        std::vector<double> v;
+        for (int t = 0; t < trials; ++t) {
+            v.push_back(timer.measure_us(s, [&] {
+                for (int r = 0; r < 20; ++r) exe.launch(s);
+            }) / 20.0);
+        }
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    auto time_fwd = [&] {
+        DecodeGraphDefinition def;
+        def.capture(s, [&] {
+            fwd.embed(io, s);
+            for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
+            fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
+            fwd.lm_head(ws.mix, T, ws.logits, s);
+        });
+        DecodeGraphExecutable exe;
+        exe.instantiate(def);
+        exe.upload(s);
+        for (int w = 0; w < 5; ++w) exe.launch(s);
+        std::vector<double> v;
+        for (int t = 0; t < trials; ++t)
+            v.push_back(timer.measure_us(s, [&] { for (int r = 0; r < 20; ++r) exe.launch(s); }) / 20.0);
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    const double fwd_full = time_fwd();
+    const double full     = time_graph([](int) { return true; });
+    std::cout << "\n=== Graphed verify leave-one-out (T=" << T << ", pos=" << rt.position()
+              << ", median of " << trials << " x 20 replays) ===\n"
+              << std::fixed << std::setprecision(1)
+              << "  forward graph (embed + 40 layers + head, aux streams): " << fwd_full << " us\n"
+              << "  serial sequence, all groups:                           " << full << " us\n"
+              << "  expert union per layer (mean): " << (expert_union / dims::kLayers) << "\n"
+              << "  group                    without(us)  marginal(us)  alone(us)   GB   floor(us)\n";
+    double marg_sum = 0.0;
+    for (int g = 0; g < kGCount; ++g) {
+        const double without = time_graph([g](int x) { return x != g; });
+        const double alone   = time_graph([g](int x) { return x == g; });
+        const double floor_us = gb[g] / 1652e9 * 1e6;
+        marg_sum += full - without;
+        std::cout << "  " << std::left << std::setw(24) << kGroupNames[g] << std::right
+                  << std::setw(10) << without << std::setw(13) << (full - without)
+                  << std::setw(12) << alone << std::setw(7) << std::setprecision(3) << (gb[g] / 1e9)
+                  << std::setprecision(1) << std::setw(10) << floor_us << "\n";
+    }
+    std::cout << "  sum of marginals: " << marg_sum << " us\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -453,6 +678,8 @@ int main(int argc, char** argv) {
         opt.prefill_chunk = 2048;
         int32_t ctx_pos = 256;
         int iters = 10;
+        int32_t loo_width = 0;
+        bool gather_bench = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
             if (a == "--model-dir" && i + 1 < argc) opt.model_dir = argv[++i];
@@ -462,6 +689,8 @@ int main(int argc, char** argv) {
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
+            else if (a == "--loo" && i + 1 < argc) loo_width = std::stoi(argv[++i]);
+            else if (a == "--gather-bench") gather_bench = true;
             else if (a == "--prompt-ids" && i + 1 < argc) {
                 std::ifstream in(argv[++i]);
                 for (int32_t v; in >> v;) g_ids.push_back(v);
@@ -473,6 +702,9 @@ int main(int argc, char** argv) {
         opt.max_context = std::max<std::int32_t>(opt.max_context, ctx_pos + 1024);
 
         ModelRuntime rt(opt);
+        if (const char* w = std::getenv("QWENGINE_PROFILE_SLEEP_S")) {
+            std::this_thread::sleep_for(std::chrono::seconds(std::atoi(w)));
+        }
         const bool block_draft = rt.has_dflash() || rt.has_dmtp();
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp && !rt.has_dmtp(), false,
                           block_draft);
@@ -485,6 +717,35 @@ int main(int argc, char** argv) {
         }
         rt.reset_sequence();
         rt.prefill(prompt);
+        if (loo_width > 0) {
+            profile_verify_leave_one_out(rt, loo_width, iters);
+            return 0;
+        }
+        if (gather_bench) {
+            // Host PLE gather for T=8 rows: into the mapped staging buffer vs plain memory.
+            std::vector<std::uint8_t> plain(std::size_t(64) * 16 * 128);
+            auto bench = [&](std::uint8_t* dst, std::size_t stride) {
+                std::vector<double> v;
+                for (int i = 0; i < 400; ++i) {
+                    const int32_t* toks = g_ids.data() + (std::size_t(i) * stride) % (g_ids.size() - 8);
+                    const auto a = std::chrono::steady_clock::now();
+                    rt.ple_store().gather_tokens(toks, 8, rt.ngram_history(), dst);
+                    v.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() * 1e6);
+                }
+                std::sort(v.begin(), v.end());
+                return std::make_tuple(v[v.size() / 2], v[v.size() * 9 / 10], v.back());
+            };
+            for (int rep = 0; rep < 2; ++rep) {
+                auto [m1, p1, x1] = bench(rt.ple_staging_host(), 7919);
+                auto [m2, p2, x2] = bench(plain.data(), 7919);
+                auto [m3, p3, x3] = bench(plain.data(), 0);
+                std::cout << std::fixed << std::setprecision(1)
+                          << "gather T=8 us (median/p90/max): staging " << m1 << "/" << p1 << "/" << x1
+                          << "  plain " << m2 << "/" << p2 << "/" << x2
+                          << "  plain same-tokens " << m3 << "/" << p3 << "/" << x3 << "\n";
+            }
+            return 0;
+        }
 
         // 1. Measure actual CUDA-graphed T=1 and T=4 wall-clock step time
         auto r0 = runner.first_token(ctx_pos);
@@ -494,15 +755,18 @@ int main(int argc, char** argv) {
             auto r = runner.step(anchor, {}, false);
             anchor = r.licensed[r.count - 1];
         }
-        double sum_t1 = 0.0;
+        double sum_t1 = 0.0, gpu_t1 = 0.0;
         for (int i = 0; i < 40; ++i) {
             auto r = runner.step(anchor, {}, false);
             sum_t1 += r.seconds;
+            gpu_t1 += r.gpu_seconds;
             anchor = r.licensed[r.count - 1];
         }
         std::cout << std::fixed << std::setprecision(2)
                   << "CUDA-graph T=1 decode: " << (sum_t1 / 40.0 * 1e6) << " us/step ("
-                  << (40.0 / sum_t1) << " tok/s)\n";
+                  << (40.0 / sum_t1) << " tok/s)";
+        if (gpu_t1 > 0) std::cout << " gpu " << (gpu_t1 / 40.0 * 1e6) << " us";
+        std::cout << "\n";
 
         if (rt.options().mtp || block_draft) {
             const char* tag = rt.has_dmtp() ? "DMTP" : rt.has_dflash() ? "DFlash2" : "MTP";
@@ -517,15 +781,19 @@ int main(int argc, char** argv) {
                     auto r = runner.step(anchor, d, false);
                     anchor = r.licensed[r.count - 1];
                 }
-                double sum = 0.0;
+                double sum = 0.0, gpu = 0.0, prep = 0.0;
                 for (int i = 0; i < 40; ++i) {
                     next_drafts();
                     auto r = runner.step(anchor, d, false);
                     sum += r.seconds;
+                    gpu += r.gpu_seconds;
+                    prep += r.host_prep_seconds;
                     anchor = r.licensed[r.count - 1];
                 }
                 std::cout << "CUDA-graph T=" << (drafts + 1) << " verify+" << tag << ": "
-                          << (sum / 40.0 * 1e6) << " us/step (" << (40.0 / sum) << " steps/s)\n";
+                          << (sum / 40.0 * 1e6) << " us/step (" << (40.0 / sum) << " steps/s)";
+                if (gpu > 0) std::cout << " gpu " << (gpu / 40.0 * 1e6) << " us prep " << (prep / 40.0 * 1e6) << " us";
+                std::cout << "\n";
             };
             measure_width(1);
             measure_width(2);
