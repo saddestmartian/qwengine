@@ -72,7 +72,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
         const bool block_draft = has_dflash || has_dmtp;
         if ((options_.mtp && !has_dmtp) || (block_draft && options_.dflash_use_draft_head)) {
-            const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
+            // qwengine-fast: QWENGINE_DRAFT_VOCAB_FILE overrides <model_dir>/draft-vocab.bin.
+            const char* vocab_env = std::getenv("QWENGINE_DRAFT_VOCAB_FILE");
+            const std::filesystem::path vocab_path =
+                vocab_env ? std::filesystem::path(vocab_env) : options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
             std::vector<int32_t> vocab;
