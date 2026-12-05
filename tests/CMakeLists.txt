@@ -43,3 +43,10 @@ target_link_libraries(test_indexer PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME indexer COMMAND test_indexer --no-timing)
+
+add_executable(test_draft_shape test_draft_shape.cu)
+qwengine_internal_includes(test_draft_shape)
+target_link_libraries(test_draft_shape PRIVATE
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME draft_shape COMMAND test_draft_shape)

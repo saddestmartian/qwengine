@@ -692,7 +692,7 @@ void Forward::dmtp_draft(const __nv_bfloat16* h_mtp, const int32_t* anchor_dev,
     k::dflash_select_candidates(ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16, ws.dmtp_g,
                                 dm.selector().predecessor_codebook, dm.selector().successor_codebook,
                                 drafts_out, ws.dmtp_frontier, seq_dev, sampling_cfg, R, drafts_out + 1,
-                                dists_out + 1, s);
+                                dists_out + 1, s, /*slot_base=*/1);
 }
 
 }  // namespace qwengine::model

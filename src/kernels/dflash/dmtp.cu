@@ -113,27 +113,10 @@ __global__ void dmtp_t1_select_kernel(const float* __restrict__ vals,
         if (dist_out) dist_out->n = 0;
         return;
     }
-    float max_v = vals[0];
-    for (int c = 1; c < kN; ++c) max_v = fmaxf(max_v, vals[c]);
-    const float inv_t = 1.0f / cfg.temperature;
     float probs[kN];
-    float z = 0.0f;
-    for (int c = 0; c < kN; ++c) {
-        probs[c] = expf((vals[c] - max_v) * inv_t);
-        z += probs[c];
-    }
-    const float inv_z = 1.0f / z;
-    for (int c = 0; c < kN; ++c) probs[c] *= inv_z;
     const float u = sampling_uniform(cfg.seed, frontier, kSamplePurposeDraft, seq_dev ? *seq_dev : 0u);
-    int best      = kN - 1;
-    float cdf     = 0.0f;
-    for (int c = 0; c < kN; ++c) {
-        cdf += probs[c];
-        if (u < cdf) {
-            best = c;
-            break;
-        }
-    }
+    const int best = draft_shaped_sample<kN>(vals, cfg.temperature, cfg.draft_temp_scale[0],
+                                             cfg.draft_cut[0], u, probs);
     *t1_out = ids[best];
     if (dist_out) {
         dist_out->n = kN;
