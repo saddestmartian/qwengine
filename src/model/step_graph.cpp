@@ -6,6 +6,8 @@
 #include "kernels/head/head.h"
 #include "kernels/ple/ple.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -337,6 +339,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         auto& g = graphs_[std::size_t(T)];
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });
+        spdlog::info("decode graph T={} captured: {} nodes", T, def.topology_signature().first);
         g = std::make_unique<DecodeGraphExecutable>();
         g->instantiate(def);
         g->upload(s);

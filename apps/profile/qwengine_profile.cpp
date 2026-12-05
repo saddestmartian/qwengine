@@ -362,6 +362,8 @@ int main(int argc, char** argv) {
             else if (a == "--no-mtp") opt.mtp = false;
             else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
+        // qwengine-fast: size the context to the requested depth (was a fixed 16384).
+        opt.max_context = std::max<std::int32_t>(opt.max_context, ctx_pos + 1024);
 
         ModelRuntime rt(opt);
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());

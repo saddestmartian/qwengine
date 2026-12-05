@@ -1,10 +1,16 @@
 #include "io/ple_store.h"
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
+#include <fcntl.h>
 #include <sys/mman.h>
 
 namespace qwengine::io {
@@ -74,6 +80,14 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
         }
     }
 
+    // qwengine-fast: by default copy the whole table into anonymous RAM at load. The mmap path
+    // (QWENGINE_PLE_MMAP=1) faults 4 KB pages from disk under MADV_RANDOM whenever the page cache
+    // cannot hold the 20.5 GB table next to the expert files, stalling every prefill chunk and
+    // decode round on serial major faults.
+    const char* mmap_env = std::getenv("QWENGINE_PLE_MMAP");
+    const bool resident  = !(mmap_env && mmap_env[0] == '1');
+    std::vector<std::pair<const SafetensorsFile*, std::uint64_t>> sources;
+
     // mmap every unique safetensors shard that holds ngram_embedding.shard_0..127.
     std::unordered_map<const SafetensorsFile*, const std::uint8_t*> file_map;
     shard_base_.resize(kNgramShards, nullptr);
@@ -91,6 +105,10 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
                 params_.shard_rows = rows;
             } else if (rows != params_.shard_rows) {
                 throw std::runtime_error("PleStore: unequal shard row count in " + name);
+            }
+            if (resident) {
+                sources.emplace_back(ref.file, ref->offset);
+                continue;
             }
             auto it = file_map.find(ref.file);
             if (it == file_map.end()) {
@@ -115,6 +133,7 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
     }
 
     params_.total_rows = params_.shard_rows * kNgramShards;
+    if (resident) load_resident(sources);
     for (int h = 0; h < kNgramHeads; ++h) {
         if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0 ||
             static_cast<std::uint64_t>(params_.head_offsets[h] + params_.head_sizes[h]) >
@@ -122,6 +141,39 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
             throw std::runtime_error("PleStore: head range exceeds total PLE rows");
         }
     }
+}
+
+void PleStore::load_resident(
+    const std::vector<std::pair<const SafetensorsFile*, std::uint64_t>>& sources) {
+    const std::uint64_t shard_bytes = params_.shard_rows * kNgramRowBytes;
+    const std::size_t total         = static_cast<std::size_t>(shard_bytes * sources.size());
+    void* buf = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) throw std::runtime_error("PleStore: cannot allocate resident PLE table");
+    ::madvise(buf, total, MADV_HUGEPAGE);
+    mappings_.push_back(MappedFile{buf, total});
+    auto* base = static_cast<std::uint8_t*>(buf);
+
+    std::atomic<std::size_t> next{0};
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    auto worker = [&] {
+        for (std::size_t s = next++; s < sources.size(); s = next++) {
+            try {
+                const auto& [file, offset] = sources[s];
+                file->read_range(offset, shard_bytes, base + s * shard_bytes);
+                ::posix_fadvise(file->fd(), static_cast<off_t>(offset),
+                                static_cast<off_t>(shard_bytes), POSIX_FADV_DONTNEED);
+            } catch (...) {
+                std::lock_guard lock(failure_mutex);
+                if (!failure) failure = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) threads.emplace_back(worker);
+    for (auto& t : threads) t.join();
+    if (failure) std::rethrow_exception(failure);
+    for (std::size_t s = 0; s < sources.size(); ++s) shard_base_[s] = base + s * shard_bytes;
 }
 
 PleStore::~PleStore() {

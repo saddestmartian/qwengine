@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace qwengine::io {
@@ -76,6 +77,9 @@ private:
         void* addr         = nullptr;
         std::size_t length = 0;
     };
+
+    // Copies every shard into one anonymous buffer (8 reader threads) and drops their page cache.
+    void load_resident(const std::vector<std::pair<const SafetensorsFile*, std::uint64_t>>& sources);
 
     PleParams params_{};
     std::vector<MappedFile> mappings_;
