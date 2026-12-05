@@ -4,6 +4,7 @@
 // paged KV caches and indexer state (12 main layers + the MTP layer), and the PLE conv state.
 #include "core/arena.h"
 #include "kernels/dflash/dflash.h"
+#include "kernels/dflash/dmtp.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/qsa/qsa.h"
 
@@ -26,6 +27,7 @@ struct StateOptions {
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
   bool has_mtp = true;
   bool has_dflash = false;
+  bool has_dmtp = false;  // DMTP draft K/V: 4 sliding rings + 1 full-context cache
 };
 
 struct QsaLayerState {
@@ -85,8 +87,14 @@ class ModelState {
     return dflash_v_.at(std::size_t(layer));
   }
 
+  // DMTP draft K/V, BF16 [slots][2][256] each: layers 0..3 use 2048-slot rings (slot = pos & 2047),
+  // layer 4 a position-addressed cache of `capacity()` slots (a position region).
+  [[nodiscard]] bool has_dmtp() const noexcept { return options_.has_dmtp; }
+  [[nodiscard]] __nv_bfloat16* dmtp_k(int32_t layer) const { return dmtp_k_.at(std::size_t(layer)); }
+  [[nodiscard]] __nv_bfloat16* dmtp_v(int32_t layer) const { return dmtp_v_.at(std::size_t(layer)); }
+
   // Raw device regions for session snapshots: (pointer, bytes) of everything that is not
-  // position-addressed (GDN state image, PLE state, indexer rings, DFlash2 KV ring).
+  // position-addressed (GDN state image, PLE state, indexer rings, DFlash2 / DMTP KV rings).
   struct Region {
     void* data;
     std::size_t bytes;
@@ -109,6 +117,10 @@ class ModelState {
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_v_{};
   unsigned char* dflash_ring_base_ = nullptr;
   std::size_t dflash_ring_bytes_ = 0;
+  unsigned char* dmtp_ring_base_ = nullptr;
+  std::size_t dmtp_ring_bytes_ = 0;
+  std::array<__nv_bfloat16*, kernels::kDmtpLayers> dmtp_k_{};
+  std::array<__nv_bfloat16*, kernels::kDmtpLayers> dmtp_v_{};
   std::size_t gdn_pool_bytes_ = 0;
 };
 

@@ -67,6 +67,8 @@ public:
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const DmtpWeights& dmtp_weights() const noexcept { return dmtp_weights_; }
+    [[nodiscard]] bool has_dmtp() const noexcept { return dmtp_weights_.loaded(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -125,6 +127,7 @@ private:
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
+    DmtpWeights dmtp_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
