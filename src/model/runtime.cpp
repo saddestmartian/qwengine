@@ -353,7 +353,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             mio.T             = cols;
             mio.tokens        = w.tokens + 1;
             mio.last_position = p0 + cols - 1;
-            forward_->mtp_layer_prefill(w.X, mio, stream_);
+            if (hooks && hooks->on_mtp_hidden) {
+                forward_->mtp_layer(w.X, mio, stream_);
+                forward_->final_mixer(weights_.mtp().mixer, w.X_mtp, cols, w.mix, stream_);
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+                hooks->on_mtp_hidden(p0, cols, w.mix);
+            } else {
+                forward_->mtp_layer_prefill(w.X, mio, stream_);
+            }
         }
     }
     if (dflash_weights_.loaded()) {

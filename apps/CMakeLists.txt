@@ -32,4 +32,9 @@ if(TARGET qwengine_engine)
   add_executable(qwengine-profile profile/qwengine_profile.cpp)
   qwengine_internal_includes(qwengine-profile)
   target_link_libraries(qwengine-profile PRIVATE qwengine_model spdlog::spdlog CUDA::cudart)
+
+  # qwengine-fast: DMTP training-feature dump.
+  add_executable(qwengine-dump dump/qwengine_dump.cpp)
+  qwengine_internal_includes(qwengine-dump)
+  target_link_libraries(qwengine-dump PRIVATE qwengine_model qwengine_text qwengine::json spdlog::spdlog CUDA::cudart)
 endif()
