@@ -112,13 +112,13 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     }();
     int kd = std::min(kmtp, draft_cap);
     // qwengine-fast: QWENGINE_SPEC_CONF="tau/kmin" verifies draft j only while
-    // prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau (at least kmin drafts). Unset = full width.
+    // prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau (at least kmin drafts). Default 0.2/2; "0" = full width.
     // Slot j's decision must not use its own draft d_j: a rule on q_j(d_j) itself skews the
     // output toward drafts the proposal favours (exact enumeration: up to 0.25 off); this one
     // depends only on what is fixed before d_j is drawn, so the output distribution is exact.
     static const std::pair<double, int> conf_rule = [] {
       const char* e = std::getenv("QWENGINE_SPEC_CONF");
-      if (e == nullptr || e[0] == '\0') return std::pair<double, int>{0.0, 0};
+      if (e == nullptr || e[0] == '\0') return std::pair<double, int>{0.2, 2};
       char* end = nullptr;
       const double tau = std::strtod(e, &end);
       const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
