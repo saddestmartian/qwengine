@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -58,6 +59,15 @@ struct Timer {
     }
 };
 
+// qwengine-fast: real token ids (from --prompt-ids) so verify rows route like real text; the
+// original profiler used token 100 everywhere, which sends all rows to the same experts.
+std::vector<int32_t> g_ids;
+std::size_t g_cursor = 0;
+int32_t profile_token(std::size_t offset) {
+    if (g_ids.empty()) return 100;
+    return g_ids[(g_cursor + offset) % g_ids.size()];
+}
+
 void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     cudaStream_t s  = rt.stream();
     Workspace& ws   = rt.ws();
@@ -65,8 +75,9 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     Forward& fwd    = rt.forward();
     const auto& wts = rt.weights();
 
-    // Prepare T dummy tokens at current position
+    // Prepare T tokens at the current position: real text when --prompt-ids was given.
     std::vector<int32_t> h_toks(T, 100);
+    for (int32_t i = 0; i < T; ++i) h_toks[std::size_t(i)] = profile_token(i);
     std::vector<int32_t> h_pos(T);
     for (int32_t i = 0; i < T; ++i) h_pos[i] = rt.position() + i;
     CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
@@ -360,6 +371,11 @@ int main(int argc, char** argv) {
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
+            else if (a == "--prompt-ids" && i + 1 < argc) {
+                std::ifstream in(argv[++i]);
+                for (int32_t v; in >> v;) g_ids.push_back(v);
+                if (g_ids.empty()) throw std::invalid_argument("--prompt-ids: no ids");
+            }
             else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
         // qwengine-fast: size the context to the requested depth (was a fixed 16384).
@@ -368,8 +384,12 @@ int main(int argc, char** argv) {
         ModelRuntime rt(opt);
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());
 
-        // Prefill `ctx_pos` tokens
+        // Prefill `ctx_pos` tokens (real text cycled from --prompt-ids, else token 100)
         std::vector<int32_t> prompt(std::size_t(ctx_pos), 100);
+        if (!g_ids.empty()) {
+            for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = g_ids[i % g_ids.size()];
+            g_cursor = prompt.size() % g_ids.size();
+        }
         rt.reset_sequence();
         rt.prefill(prompt);
 
@@ -395,12 +415,18 @@ int main(int argc, char** argv) {
             const char* tag = rt.has_dflash() ? "DFlash2" : "MTP";
             auto measure_width = [&](int drafts) {
                 std::vector<int32_t> d(std::size_t(drafts), 100);
+                auto next_drafts = [&] {
+                    for (int j = 0; j < drafts; ++j) d[std::size_t(j)] = profile_token(std::size_t(j));
+                    g_cursor += 7919;  // a different stretch of real text each step
+                };
                 for (int i = 0; i < 8; ++i) {
+                    next_drafts();
                     auto r = runner.step(anchor, d, false);
                     anchor = r.licensed[r.count - 1];
                 }
                 double sum = 0.0;
                 for (int i = 0; i < 40; ++i) {
+                    next_drafts();
                     auto r = runner.step(anchor, d, false);
                     sum += r.seconds;
                     anchor = r.licensed[r.count - 1];

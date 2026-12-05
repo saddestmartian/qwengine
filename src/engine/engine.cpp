@@ -607,6 +607,13 @@ void Engine::Impl::process(RequestState& rq) {
                                     options.speculative.backend == SpeculativeBackend::Lookup;
         result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
         const auto t_decode = Clock::now();
+        // qwengine-fast: QWENGINE_ROUND_TIMING=1 logs where each decode round's wall time goes.
+        static const bool round_timing = [] {
+            const char* e = std::getenv("QWENGINE_ROUND_TIMING");
+            return e != nullptr && e[0] == '1';
+        }();
+        double rt_plan = 0.0, rt_step = 0.0, rt_gpu = 0.0, rt_feed = 0.0;
+        std::uint64_t rt_rounds = 0, rt_width = 0;
         struct {
             int width      = 0;
             double seconds = 0.0;
@@ -645,6 +652,7 @@ void Engine::Impl::process(RequestState& rq) {
                 publish(session.commit_preview());
                 break;
             }
+            const auto rt_t0       = Clock::now();
             const std::int32_t pos = rt_->position();
             const auto remaining   = static_cast<std::uint32_t>(effective - generated.size());
             const std::uint32_t model_remaining = session.model_token_budget_remaining(remaining);
@@ -675,8 +683,10 @@ void Engine::Impl::process(RequestState& rq) {
                 drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
             }
 
+            const auto rt_t1 = Clock::now();
             const model::StepResult r =
                 runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
+            const auto rt_t2 = Clock::now();
             const int width = 1 + choice.k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
@@ -720,8 +730,25 @@ void Engine::Impl::process(RequestState& rq) {
             mtp_available = r.mtp_count;
             decision      = feed(licensed);
             if (local_.decode_steps % 32 == 0) publish_stats();
+            if (round_timing) {
+                const auto rt_t3 = Clock::now();
+                rt_plan += seconds_between(rt_t0, rt_t1);
+                rt_step += seconds_between(rt_t1, rt_t2);
+                rt_gpu += r.seconds;
+                rt_feed += seconds_between(rt_t2, rt_t3);
+                ++rt_rounds;
+                rt_width += std::uint64_t(width);
+            }
         }
         record_timed();
+        if (round_timing && rt_rounds > 0) {
+            const double n = double(rt_rounds);
+            spdlog::info("round timing: {} rounds, mean width {:.2f}, per round ms: plan {:.3f} "
+                         "step {:.3f} (timed inside step {:.3f}) feed {:.3f}; decode wall {:.3f}",
+                         rt_rounds, double(rt_width) / n, 1e3 * rt_plan / n, 1e3 * rt_step / n,
+                         1e3 * rt_gpu / n, 1e3 * rt_feed / n,
+                         1e3 * seconds_between(t_decode, Clock::now()) / n);
+        }
         const auto t_end                       = Clock::now();
         result.timings.decode_seconds          = seconds_between(t_decode, t_end);
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
