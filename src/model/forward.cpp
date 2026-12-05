@@ -651,10 +651,29 @@ void Forward::dmtp_draft(const __nv_bfloat16* h_mtp, const int32_t* anchor_dev,
     constexpr int32_t B   = k::kDmtpBlock;
     constexpr int32_t R   = k::kDmtpScored;
 
+    // qwengine-fast: with a draft vocabulary built, both proposal heads read the 32K/49K-row
+    // shortlist plus the per-sequence supplement (out-of-list ids seen in this sequence, scored
+    // against the full lm_head) instead of two full 248K-row lm_head passes. Verification is
+    // unchanged (full vocabulary), so only the proposals change.
+    const bool use_short = ctx_.weights->draft_head().codes != nullptr;
+    const auto propose_topk16 = [&](const __nv_bfloat16* x, int32_t rows, float* vals,
+                                    int32_t* ids) {
+        if (!use_short) {
+            lm_head(x, rows, ws.logits, s);
+            k::dflash_topk16(ws.logits, rows, dims::kVocab, nullptr, ws.dflash_topk_ws, vals, ids, s);
+            return;
+        }
+        draft_head(x, rows, ws.logits, s);
+        k::dflash_score_supplement_fp8(x, rows, ctx_.weights->lm_head().codes,
+                                       ctx_.weights->lm_head().scales, ws.dflash_supp_ids,
+                                       ws.dflash_supp_count, ws.dflash_supp_logits, s);
+        k::dflash_topk16(ws.logits, rows, ctx_.weights->draft_head().n, ctx_.weights->draft_vocab(),
+                         ws.dflash_topk_ws, vals, ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
+                         ws.dflash_supp_count);
+    };
+
     // T1 from the MTP head (drafts_out[0] doubles as the block's T1 token).
-    lm_head(h_mtp, 1, ws.logits, s);
-    k::dflash_topk16(ws.logits, 1, dims::kVocab, nullptr, ws.dflash_topk_ws, ws.dmtp_topk_vals,
-                     ws.dmtp_topk_ids, s);
+    propose_topk16(h_mtp, 1, ws.dmtp_topk_vals, ws.dmtp_topk_ids);
     k::dmtp_t1_select(ws.dmtp_topk_vals, ws.dmtp_topk_ids, sampling_cfg, pos0_dev, add_count_dev,
                       seq_dev, ws.dmtp_frontier, drafts_out, dists_out, s);
     k::rmsnorm_bf16(h_mtp, 1, k::kDmtpHidden, dm.conditioner().norm.data, ws.dmtp_cond_n, s);
@@ -668,9 +687,7 @@ void Forward::dmtp_draft(const __nv_bfloat16* h_mtp, const int32_t* anchor_dev,
 
     // Block rows 1..6 propose slots 2..7; the walk starts from T1.
     const __nv_bfloat16* rows = ws.dmtp_out + k::kDmtpHidden;
-    lm_head(rows, R, ws.logits, s);
-    k::dflash_topk16(ws.logits, R, dims::kVocab, nullptr, ws.dflash_topk_ws, ws.dmtp_topk_vals + 16,
-                     ws.dmtp_topk_ids + 16, s);
+    propose_topk16(rows, R, ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16);
     dense(rows, R, dm.selector().hidden_projection, k::linear_store_f32(ws.dmtp_g), s);
     k::dflash_select_candidates(ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16, ws.dmtp_g,
                                 dm.selector().predecessor_codebook, dm.selector().successor_codebook,

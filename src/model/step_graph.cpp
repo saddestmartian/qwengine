@@ -345,6 +345,7 @@ StepResult StepRunner::first_token(int32_t length) {
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_dflash && dmtp_) {
         // Prompt taps and context K/V were materialized by the prefill; the anchor sits at `length`.
+        rt_.sync_dflash_supplement(s);
         enqueue_dmtp(1, x_last, &in_dev_->length, nullptr, s);
     } else if (draft_dflash) {
         rt_.sync_dflash_supplement(s);

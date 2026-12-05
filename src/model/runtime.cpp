@@ -70,7 +70,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             dmtp_weights_ = DmtpWeights::load(options_.dflash_dir, stream_);
         }
 
-        if ((options_.mtp && !has_dmtp) || (has_dflash && options_.dflash_use_draft_head)) {
+        const bool block_draft = has_dflash || has_dmtp;
+        if ((options_.mtp && !has_dmtp) || (block_draft && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
@@ -87,7 +88,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
                 // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
                 int32_t draft_vocab_size = kDefaultDraftVocab;
-                if (has_dflash) {
+                if (block_draft) {
                     if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
                         const int v = std::atoi(env);
                         if (v == 32768 || v == 49152) draft_vocab_size = v;
@@ -103,7 +104,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 }
             }
             weights_.build_draft_head(vocab, stream_);
-            if (has_dflash) {
+            if (block_draft) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
                     if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
@@ -115,7 +116,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             }
             spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
                          double(vocab.size()) * dims::kHidden / double(1 << 20),
-                         has_dflash ? " + 512-token per-sequence supplement" : "");
+                         block_draft ? " + 512-token per-sequence supplement" : "");
         }
 
         const int32_t eos =
