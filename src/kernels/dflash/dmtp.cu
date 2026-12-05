@@ -9,8 +9,11 @@
 #include <climits>
 #include "kernels/head/sampling_device.cuh"
 
+#include <cuda_fp8.h>
+
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace qwengine::kernels {
@@ -33,11 +36,10 @@ __device__ __forceinline__ void dmtp_rope_sincos(std::int32_t pos, int i, float&
 }
 
 // One 256-wide head (128 threads, dims tid and tid + 128): zero-centered RMSNorm (w = FP32 1 + w),
-// BF16-rounded, then partial RoPE at `pos`, written to `dst`.
-__device__ __forceinline__ void norm_rope_head(const __nv_bfloat16* __restrict__ src,
-                                               const float* __restrict__ w, std::int32_t pos,
-                                               __nv_bfloat16* __restrict__ dst, float* red,
-                                               float* xs) {
+// BF16-rounded, then partial RoPE at `pos`; the thread's two values in y0 / y1.
+__device__ __forceinline__ void norm_rope_values(const __nv_bfloat16* __restrict__ src,
+                                                 const float* __restrict__ w, std::int32_t pos,
+                                                 float* red, float* xs, float& y0, float& y1) {
     const int tid  = static_cast<int>(threadIdx.x);
     const float x0 = __bfloat162float(src[tid]);
     const float x1 = __bfloat162float(src[tid + 128]);
@@ -55,8 +57,33 @@ __device__ __forceinline__ void norm_rope_head(const __nv_bfloat16* __restrict__
         dmtp_rope_sincos(pos, tid & (half - 1), s, c);
         y = tid < half ? xs[tid] * c - xs[tid + half] * s : xs[tid] * c + xs[tid - half] * s;
     }
-    dst[tid]       = __float2bfloat16(y);
-    dst[tid + 128] = __float2bfloat16(xs[tid + 128]);
+    y0 = y;
+    y1 = xs[tid + 128];
+}
+
+__device__ __forceinline__ void norm_rope_head(const __nv_bfloat16* __restrict__ src,
+                                               const float* __restrict__ w, std::int32_t pos,
+                                               __nv_bfloat16* __restrict__ dst, float* red,
+                                               float* xs) {
+    float y0, y1;
+    norm_rope_values(src, w, pos, red, xs, y0, y1);
+    dst[threadIdx.x]       = __float2bfloat16(y0);
+    dst[threadIdx.x + 128] = __float2bfloat16(y1);
+}
+
+// qwengine-fast: FP8 full-context cache. One 256-wide head (BF16-valued y0 / y1 per thread) stored
+// as E4M3 bytes with a per-(token, head) scale amax / 448; the value read back is byte * scale.
+__device__ __forceinline__ void store_fp8_head(float y0, float y1, unsigned char* __restrict__ dst,
+                                               float* __restrict__ scale_out, float* red) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const float m = warp_max(fmaxf(fabsf(y0), fabsf(y1)));
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    const float amax  = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    const float scale = amax > 0.0f ? amax / 448.0f : 1.0f;
+    dst[tid]          = __nv_fp8_e4m3(y0 / scale).__x;
+    dst[tid + 128]    = __nv_fp8_e4m3(y1 / scale).__x;
+    if (tid == 0) *scale_out = scale;
 }
 
 // ---------------------------------------------------------------------------
@@ -68,7 +95,8 @@ __global__ void dmtp_ctx_kv_write_kernel(const __nv_bfloat16* __restrict__ kv_ra
                                          const std::int32_t* __restrict__ valid_count_dev,
                                          std::int32_t min_row, std::int32_t pos0_host,
                                          std::int32_t cache_mask, __nv_bfloat16* __restrict__ k_cache,
-                                         __nv_bfloat16* __restrict__ v_cache) {
+                                         __nv_bfloat16* __restrict__ v_cache,
+                                         float* __restrict__ fp8_scales) {
     const int t = static_cast<int>(blockIdx.x) + min_row;
     if (valid_count_dev && t >= *valid_count_dev) return;
     const std::int32_t pos  = (pos0_dev ? *pos0_dev : pos0_host) + t;
@@ -79,16 +107,30 @@ __global__ void dmtp_ctx_kv_write_kernel(const __nv_bfloat16* __restrict__ kv_ra
     if (head >= kDmtpKvHeads) {
         const int vh             = head - kDmtpKvHeads;
         const __nv_bfloat16* src = row + kDmtpKvDim + vh * kDmtpHeadDim;
-        __nv_bfloat16* dst = v_cache + static_cast<std::int64_t>(slot) * kDmtpKvDim + vh * kDmtpHeadDim;
+        const std::int64_t off   = static_cast<std::int64_t>(slot) * kDmtpKvDim + vh * kDmtpHeadDim;
+        if (fp8_scales) {
+            __shared__ float vred[4];
+            store_fp8_head(__bfloat162float(src[tid]), __bfloat162float(src[tid + 128]),
+                           reinterpret_cast<unsigned char*>(v_cache) + off,
+                           fp8_scales + static_cast<std::int64_t>(slot) * 4 + 2 + vh, vred);
+            return;
+        }
+        __nv_bfloat16* dst = v_cache + off;
         dst[tid]       = src[tid];
         dst[tid + 128] = src[tid + 128];
         return;
     }
     __shared__ float red[4];
     __shared__ float xs[kDmtpHeadDim];
-    norm_rope_head(row + head * kDmtpHeadDim, k_norm, pos,
-                   k_cache + static_cast<std::int64_t>(slot) * kDmtpKvDim + head * kDmtpHeadDim, red,
-                   xs);
+    const std::int64_t off = static_cast<std::int64_t>(slot) * kDmtpKvDim + head * kDmtpHeadDim;
+    if (fp8_scales) {
+        float y0, y1;
+        norm_rope_values(row + head * kDmtpHeadDim, k_norm, pos, red, xs, y0, y1);
+        store_fp8_head(bf16_round(y0), bf16_round(y1), reinterpret_cast<unsigned char*>(k_cache) + off,
+                       fp8_scales + static_cast<std::int64_t>(slot) * 4 + head, red);
+        return;
+    }
+    norm_rope_head(row + head * kDmtpHeadDim, k_norm, pos, k_cache + off, red, xs);
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +516,82 @@ __device__ __forceinline__ void dmtp_load_chunk(__nv_bfloat16* sk, __nv_bfloat16
     cp_commit();
 }
 
+// qwengine-fast: FP8 context cache (E4M3 [slots][2][256] K and V, scales FP32 [slots][4] =
+// k0 k1 v0 v1). A raw stage holds one chunk's K bytes, V bytes and scale rows; only context keys
+// (p < frontier) are fetched, the rest zero-fill.
+constexpr int kRawKv    = kChunk * kDmtpHeadDim;      // bytes of one chunk's K (or V) for one head
+constexpr int kRawStage = 2 * kRawKv + kChunk * 16;  // K | V | scale rows
+static_assert(2 * kChunk * kSmemStride * 2 + 2 * kRawStage <= kMmaRows * kSmemStride * 2,
+              "the BF16 stage and two raw FP8 stages fit in the Q staging area");
+
+__device__ __forceinline__ void dmtp_load_chunk_fp8(unsigned char* raw,
+                                                    const unsigned char* __restrict__ k_cache,
+                                                    const unsigned char* __restrict__ v_cache,
+                                                    const float* __restrict__ scales, std::int32_t p0,
+                                                    std::int32_t k_end, std::int32_t frontier,
+                                                    std::int32_t cache_mask, int kvh) {
+    for (int i = static_cast<int>(threadIdx.x); i < kChunk * 16; i += kMmaThreads) {
+        const int key        = i >> 4;
+        const int part       = i & 15;
+        const std::int32_t p = p0 + key;
+        const bool live      = p < k_end && p < frontier;
+        const std::int64_t off =
+            live ? static_cast<std::int64_t>(p & cache_mask) * kDmtpKvDim + kvh * kDmtpHeadDim + part * 16 : 0;
+        cp_async_zfill<16, Cache::cg>(raw + key * kDmtpHeadDim + part * 16, k_cache + off, live ? 16 : 0);
+        cp_async_zfill<16, Cache::cg>(raw + kRawKv + key * kDmtpHeadDim + part * 16, v_cache + off,
+                                      live ? 16 : 0);
+    }
+    if (threadIdx.x < kChunk) {
+        const std::int32_t p = p0 + static_cast<int>(threadIdx.x);
+        const bool live      = p < k_end && p < frontier;
+        const float* src     = live ? scales + static_cast<std::int64_t>(p & cache_mask) * 4 : scales;
+        cp_async_zfill<16, Cache::cg>(raw + 2 * kRawKv + threadIdx.x * 16, src, live ? 16 : 0);
+    }
+    cp_commit();
+}
+
+__device__ __forceinline__ unsigned fp8x2_to_bf16x2(unsigned short v) {
+    const __half2_raw h    = __nv_cvt_fp8x2_to_halfraw2(v, __NV_E4M3);
+    const float2 f         = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&b);
+}
+
+// Raw stage -> the BF16 K/V stage (unscaled E4M3 values, exact in BF16); block keys
+// (frontier <= p < k_end) come straight from k_block / v_block.
+__device__ __forceinline__ void dmtp_convert_chunk_fp8(__nv_bfloat16* sk, __nv_bfloat16* sv,
+                                                       const unsigned char* raw,
+                                                       const __nv_bfloat16* __restrict__ k_block,
+                                                       const __nv_bfloat16* __restrict__ v_block,
+                                                       std::int32_t p0, std::int32_t k_end,
+                                                       std::int32_t frontier, int kvh) {
+    for (int i = static_cast<int>(threadIdx.x); i < 2 * kChunk * 16; i += kMmaThreads) {
+        const int is_v       = i >= kChunk * 16;
+        const int j          = i - is_v * kChunk * 16;
+        const int key        = j >> 4;
+        const int part       = j & 15;
+        const std::int32_t p = p0 + key;
+        __nv_bfloat16* dst   = (is_v ? sv : sk) + key * kSmemStride + part * 16;
+        uint4 lo, hi;
+        if (p >= frontier && p < k_end) {
+            const __nv_bfloat16* src =
+                (is_v ? v_block : k_block) + static_cast<std::int64_t>(p - frontier) * kDmtpKvDim +
+                kvh * kDmtpHeadDim + part * 16;
+            lo = load_vec<uint4>(src);
+            hi = load_vec<uint4>(src + 8);
+        } else {
+            const uint4 r = load_vec<uint4>(raw + is_v * kRawKv + key * kDmtpHeadDim + part * 16);
+            lo = make_uint4(fp8x2_to_bf16x2(r.x & 0xffffu), fp8x2_to_bf16x2(r.x >> 16),
+                            fp8x2_to_bf16x2(r.y & 0xffffu), fp8x2_to_bf16x2(r.y >> 16));
+            hi = make_uint4(fp8x2_to_bf16x2(r.z & 0xffffu), fp8x2_to_bf16x2(r.z >> 16),
+                            fp8x2_to_bf16x2(r.w & 0xffffu), fp8x2_to_bf16x2(r.w >> 16));
+        }
+        store_vec(dst, lo);
+        store_vec(dst + 8, hi);
+    }
+}
+
+template <bool kFp8>
 __launch_bounds__(kMmaThreads, 2) __global__
     void dmtp_attn_mma_kernel(const __nv_bfloat16* __restrict__ q,
                               const __nv_bfloat16* __restrict__ k_block,
@@ -482,7 +600,7 @@ __launch_bounds__(kMmaThreads, 2) __global__
                               const __nv_bfloat16* __restrict__ v_cache,
                               const std::int32_t* __restrict__ frontier_dev, std::int32_t B,
                               std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
-                              float* __restrict__ split_ws) {
+                              float* __restrict__ split_ws, const float* __restrict__ cache_scales) {
     __shared__ __align__(16) __nv_bfloat16 smem[kMmaRows * kSmemStride];
     const int split  = static_cast<int>(blockIdx.x);
     const int kvh    = static_cast<int>(blockIdx.y);
@@ -543,20 +661,41 @@ __launch_bounds__(kMmaThreads, 2) __global__
 
     const int nchunks = (k_end - k_begin + kChunk - 1) / kChunk;
     auto stage_k      = [&](int st) { return smem + st * 2 * kChunk * kSmemStride; };
-    dmtp_load_chunk(stage_k(0), stage_k(0) + kChunk * kSmemStride, k_block, v_block, k_cache, v_cache,
-                    k_begin, k_end, frontier, cache_mask, kvh);
+    // FP8: one BF16 K/V stage (rows 0..31), then two raw stages.
+    auto raw_stage = [&](int st) {
+        return reinterpret_cast<unsigned char*>(smem + 2 * kChunk * kSmemStride) + st * kRawStage;
+    };
+    const auto* k8 = reinterpret_cast<const unsigned char*>(k_cache);
+    const auto* v8 = reinterpret_cast<const unsigned char*>(v_cache);
+    auto load = [&](int c_index) {
+        const std::int32_t p = k_begin + c_index * kChunk;
+        if constexpr (kFp8) {
+            dmtp_load_chunk_fp8(raw_stage(c_index & 1), k8, v8, cache_scales, p, k_end, frontier, cache_mask,
+                                kvh);
+        } else {
+            __nv_bfloat16* nk = stage_k(c_index & 1);
+            dmtp_load_chunk(nk, nk + kChunk * kSmemStride, k_block, v_block, k_cache, v_cache, p, k_end,
+                            frontier, cache_mask, kvh);
+        }
+    };
+    load(0);
     for (int ch = 0; ch < nchunks; ++ch) {
         if (ch + 1 < nchunks) {
-            __nv_bfloat16* nk = stage_k((ch + 1) & 1);
-            dmtp_load_chunk(nk, nk + kChunk * kSmemStride, k_block, v_block, k_cache, v_cache,
-                            k_begin + (ch + 1) * kChunk, k_end, frontier, cache_mask, kvh);
+            load(ch + 1);
             cp_wait<1>();
         } else {
             cp_wait<0>();
         }
         __syncthreads();
-        const __nv_bfloat16* sk = stage_k(ch & 1);
+        const __nv_bfloat16* sk = stage_k(kFp8 ? 0 : (ch & 1));
         const __nv_bfloat16* sv = sk + kChunk * kSmemStride;
+        const float* sc         = nullptr;  // FP8: scale rows of this chunk's keys
+        if constexpr (kFp8) {
+            dmtp_convert_chunk_fp8(smem, smem + kChunk * kSmemStride, raw_stage(ch & 1), k_block, v_block,
+                                   k_begin + ch * kChunk, k_end, frontier, kvh);
+            sc = reinterpret_cast<const float*>(raw_stage(ch & 1) + 2 * kRawKv);
+            __syncthreads();
+        }
 
         float s[2][4] = {};
 #pragma unroll
@@ -583,8 +722,12 @@ __launch_bounds__(kMmaThreads, 2) __global__
                 const std::int32_t p = p0 + nt * 8 + 2 * c + e;
                 const bool ok        = p < k_end;
                 const bool ctx       = p < frontier;
-                s[nt][e]     = ok && (!ctx || p >= vis0) ? s[nt][e] * kScaleLog2e : -INFINITY;
-                s[nt][2 + e] = ok && (!ctx || p >= vis1) ? s[nt][2 + e] * kScaleLog2e : -INFINITY;
+                float k_scale        = kScaleLog2e;
+                if constexpr (kFp8) {
+                    if (ctx) k_scale *= sc[(nt * 8 + 2 * c + e) * 4 + kvh];
+                }
+                s[nt][e]     = ok && (!ctx || p >= vis0) ? s[nt][e] * k_scale : -INFINITY;
+                s[nt][2 + e] = ok && (!ctx || p >= vis1) ? s[nt][2 + e] * k_scale : -INFINITY;
                 mx[0]        = fmaxf(mx[0], s[nt][e]);
                 mx[1]        = fmaxf(mx[1], s[nt][2 + e]);
             }
@@ -618,6 +761,21 @@ __launch_bounds__(kMmaThreads, 2) __global__
             o[n][1] *= alpha[0];
             o[n][2] *= alpha[1];
             o[n][3] *= alpha[1];
+        }
+        if constexpr (kFp8) {
+            // P V with V = bytes * v_scale: fold the context keys' scale into P (after l is summed).
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int key = nt * 8 + 2 * c + e;
+                    if (p0 + key < frontier) {
+                        const float v_scale = sc[key * 4 + 2 + kvh];
+                        s[nt][e] *= v_scale;
+                        s[nt][2 + e] *= v_scale;
+                    }
+                }
+            }
         }
         const unsigned a0 = pack_bf16x2(s[0][0], s[0][1]);
         const unsigned a1 = pack_bf16x2(s[0][2], s[0][3]);
@@ -752,11 +910,12 @@ void dmtp_ctx_kv_write(const __nv_bfloat16* kv_raw, const float* k_norm,
                        const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                        std::int32_t T, std::int32_t min_row, std::int32_t pos0_host,
                        std::int32_t cache_mask, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, float* fp8_scales) {
     const std::int32_t rows = T - min_row;
     if (rows <= 0) return;
     dmtp_ctx_kv_write_kernel<<<dim3(unsigned(rows), 2 * kDmtpKvHeads), 128, 0, stream>>>(
-        kv_raw, k_norm, pos0_dev, valid_count_dev, min_row, pos0_host, cache_mask, k_cache, v_cache);
+        kv_raw, k_norm, pos0_dev, valid_count_dev, min_row, pos0_host, cache_mask, k_cache, v_cache,
+        fp8_scales);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -789,11 +948,19 @@ void dmtp_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                     const __nv_bfloat16* v_cache, const std::int32_t* frontier_dev, std::int32_t B,
                     std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
                     const __nv_bfloat16* qkvg, __nv_bfloat16* attn_out, float* split_ws,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, const float* cache_scales) {
     if (B < 1 || B > kDmtpBlock) throw std::invalid_argument("dmtp_attention: B must be 1..8");
     if (splits < 1 || splits > kDmtpFullSplits) throw std::invalid_argument("dmtp_attention: splits");
-    dmtp_attn_mma_kernel<<<dim3(unsigned(splits), kDmtpKvHeads), kMmaThreads, 0, stream>>>(
-        q, k_block, v_block, k_cache, v_cache, frontier_dev, B, lookback, cache_mask, splits, split_ws);
+    const dim3 grid(unsigned(splits), kDmtpKvHeads);
+    if (cache_scales) {
+        dmtp_attn_mma_kernel<true><<<grid, kMmaThreads, 0, stream>>>(
+            q, k_block, v_block, k_cache, v_cache, frontier_dev, B, lookback, cache_mask, splits, split_ws,
+            cache_scales);
+    } else {
+        dmtp_attn_mma_kernel<false><<<grid, kMmaThreads, 0, stream>>>(
+            q, k_block, v_block, k_cache, v_cache, frontier_dev, B, lookback, cache_mask, splits, split_ws,
+            nullptr);
+    }
     CUDA_CHECK(cudaGetLastError());
     dmtp_attn_merge_wide_kernel<<<dim3(kDmtpQHeads, unsigned(B)), kDmtpHeadDim, 0, stream>>>(
         split_ws, splits, qkvg, attn_out);

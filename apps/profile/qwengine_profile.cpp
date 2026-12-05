@@ -15,6 +15,7 @@
 #include "model/runtime.h"
 #include "model/step_graph.h"
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
@@ -108,18 +109,53 @@ void profile_dmtp_stages(ModelRuntime& rt, int32_t T, Timer& timer, std::map<std
         checked = true;
         const std::size_t n = std::size_t(B) * k::kDmtpQHeads * k::kDmtpHeadDim;
         std::vector<__nv_bfloat16> ref(n), got(n);
+        // FP8 full layer: random E4M3 bytes + scales in the cache, the reference reads a host
+        // dequantized BF16 copy (byte * scale).
+        float* scales = st.dmtp_full_scales();
+        __nv_bfloat16 *deq_k = nullptr, *deq_v = nullptr;
+        if (scales) {
+            int32_t frontier = 0;
+            CUDA_CHECK(cudaMemcpy(&frontier, ws.dmtp_frontier, 4, cudaMemcpyDeviceToHost));
+            const std::size_t rows = std::size_t(frontier) + k::kDmtpBlock;
+            const std::size_t elems = rows * k::kDmtpKvDim;
+            std::vector<unsigned char> kb(elems), vb(elems);
+            std::vector<float> sc(rows * 4);
+            std::vector<__nv_bfloat16> kd(elems), vd(elems);
+            uint32_t rng = 12345u;
+            auto next = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+            auto byte = [&] { unsigned char b = (unsigned char)(next() & 0xff); return (b & 0x7f) == 0x7f ? (unsigned char)(b & 0xfe) : b; };
+            for (auto& x : kb) x = byte();
+            for (auto& x : vb) x = byte();
+            for (auto& x : sc) x = 0.0005f + float(next() % 1000) * 0.0001f;
+            for (std::size_t i = 0; i < elems; ++i) {
+                const std::size_t r = i / k::kDmtpKvDim, h = (i % k::kDmtpKvDim) / k::kDmtpHeadDim;
+                __nv_fp8_e4m3 fk, fv;
+                fk.__x = kb[i];
+                fv.__x = vb[i];
+                kd[i]  = __float2bfloat16(float(fk) * sc[r * 4 + h]);
+                vd[i]  = __float2bfloat16(float(fv) * sc[r * 4 + 2 + h]);
+            }
+            CUDA_CHECK(cudaMemcpy(st.dmtp_k(4), kb.data(), elems, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(st.dmtp_v(4), vb.data(), elems, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&deq_k, elems * 2));
+            CUDA_CHECK(cudaMalloc(&deq_v, elems * 2));
+            CUDA_CHECK(cudaMemcpy(deq_k, kd.data(), elems * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(deq_v, vd.data(), elems * 2, cudaMemcpyHostToDevice));
+        }
         for (int layer : {4, 0}) {
             const bool full     = layer == 4;
             const int32_t look  = full ? -1 : k::kDmtpRing;
             const int32_t mask  = full ? 0x7fffffff : k::kDmtpRing - 1;
             const int32_t split = full ? k::kDmtpFullSplits : k::kDmtpSwaSplits;
-            k::dmtp_attention_reference(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(layer), st.dmtp_v(layer),
-                                        ws.dmtp_frontier, B, look, mask, split, ws.dmtp_qkvg,
-                                        ws.dmtp_attn, ws.dmtp_attn_ws, s);
+            const bool fp8      = full && scales;
+            k::dmtp_attention_reference(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, fp8 ? deq_k : st.dmtp_k(layer),
+                                        fp8 ? deq_v : st.dmtp_v(layer), ws.dmtp_frontier, B, look, mask,
+                                        split, ws.dmtp_qkvg, ws.dmtp_attn, ws.dmtp_attn_ws, s);
             CUDA_CHECK(cudaMemcpyAsync(ref.data(), ws.dmtp_attn, n * 2, cudaMemcpyDeviceToHost, s));
             k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(layer), st.dmtp_v(layer),
                               ws.dmtp_frontier, B, look, mask, split, ws.dmtp_qkvg, ws.dmtp_attn,
-                              ws.dmtp_attn_ws, s);
+                              ws.dmtp_attn_ws, s, fp8 ? scales : nullptr);
             CUDA_CHECK(cudaMemcpyAsync(got.data(), ws.dmtp_attn, n * 2, cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(cudaStreamSynchronize(s));
             double max_diff = 0.0, max_ref = 0.0, sum_diff = 0.0;
@@ -129,16 +165,19 @@ void profile_dmtp_stages(ModelRuntime& rt, int32_t T, Timer& timer, std::map<std
                 max_ref  = std::max(max_ref, std::abs(a));
                 sum_diff += std::abs(a - b);
             }
-            std::cout << "dmtp attention check layer " << layer << ": max |diff| " << max_diff
-                      << " mean |diff| " << sum_diff / double(n) << " max |ref| " << max_ref << '\n';
+            std::cout << "dmtp attention check layer " << layer << (fp8 ? " (fp8)" : "") << ": max |diff| "
+                      << max_diff << " mean |diff| " << sum_diff / double(n) << " max |ref| " << max_ref
+                      << '\n';
         }
+        if (deq_k) CUDA_CHECK(cudaFree(deq_k));
+        if (deq_v) CUDA_CHECK(cudaFree(deq_v));
     }
     constexpr int kRepeats = 50;  // back-to-back launches: per-launch cost without event overhead
     us["31_dmtp_attn_full_L4_per"] += timer.measure_us(s, [&] {
         for (int r = 0; r < kRepeats; ++r) {
             k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(4), st.dmtp_v(4),
                               ws.dmtp_frontier, B, -1, 0x7fffffff, k::kDmtpFullSplits, ws.dmtp_qkvg,
-                              ws.dmtp_attn, ws.dmtp_attn_ws, s);
+                              ws.dmtp_attn, ws.dmtp_attn_ws, s, st.dmtp_full_scales());
         }
     }) / kRepeats;
     us["32_dmtp_attn_swa_L0_per"] += timer.measure_us(s, [&] {

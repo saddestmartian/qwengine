@@ -28,6 +28,7 @@ struct StateOptions {
   bool has_mtp = true;
   bool has_dflash = false;
   bool has_dmtp = false;  // DMTP draft K/V: 4 sliding rings + 1 full-context cache
+  bool dmtp_fp8 = false;  // qwengine-fast: full-context DMTP cache as E4M3 + per-(token, head) scales
 };
 
 struct QsaLayerState {
@@ -92,6 +93,8 @@ class ModelState {
   [[nodiscard]] bool has_dmtp() const noexcept { return options_.has_dmtp; }
   [[nodiscard]] __nv_bfloat16* dmtp_k(int32_t layer) const { return dmtp_k_.at(std::size_t(layer)); }
   [[nodiscard]] __nv_bfloat16* dmtp_v(int32_t layer) const { return dmtp_v_.at(std::size_t(layer)); }
+  // FP32 [capacity()][4] scales of the FP8 full-context layer; null when that layer is BF16.
+  [[nodiscard]] float* dmtp_full_scales() const noexcept { return dmtp_full_scales_; }
 
   // Raw device regions for session snapshots: (pointer, bytes) of everything that is not
   // position-addressed (GDN state image, PLE state, indexer rings, DFlash2 / DMTP KV rings).
@@ -121,6 +124,7 @@ class ModelState {
   std::size_t dmtp_ring_bytes_ = 0;
   std::array<__nv_bfloat16*, kernels::kDmtpLayers> dmtp_k_{};
   std::array<__nv_bfloat16*, kernels::kDmtpLayers> dmtp_v_{};
+  float* dmtp_full_scales_ = nullptr;
   std::size_t gdn_pool_bytes_ = 0;
 };
 

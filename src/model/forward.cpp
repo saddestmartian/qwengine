@@ -606,7 +606,7 @@ void Forward::dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
               k::linear_store_bf16(ws.dmtp_ctx_kv), s);
         k::dmtp_ctx_kv_write(ws.dmtp_ctx_kv, dm.layer(l).k_norm.data, pos0_dev, valid_count_dev, T,
                              row0, pos0_host, ring ? k::kDmtpRing - 1 : 0x7fffffff, st.dmtp_k(l),
-                             st.dmtp_v(l), s);
+                             st.dmtp_v(l), s, ring ? nullptr : st.dmtp_full_scales());
     }
 }
 
@@ -627,7 +627,7 @@ void Forward::dmtp_block_layer(int32_t l, cudaStream_t s) {
     k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(l), st.dmtp_v(l), ws.dmtp_frontier, B,
                       full ? -1 : k::kDmtpRing, full ? 0x7fffffff : k::kDmtpRing - 1,
                       full ? k::kDmtpFullSplits : k::kDmtpSwaSplits, ws.dmtp_qkvg, ws.dmtp_attn,
-                      ws.dmtp_attn_ws, s);
+                      ws.dmtp_attn_ws, s, full ? st.dmtp_full_scales() : nullptr);
     dense(ws.dmtp_attn, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
     k::dmtp_conv_finish_combine(ws.dflash_sub_out, ws.dflash_conv_proj, L.attention_conv.base_kernel,
                                 ws.inj, 0.0f, B, ws.dmtp_S, s);

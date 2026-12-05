@@ -132,6 +132,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.has_mtp     = options_.mtp;
         sopt.has_dflash  = has_dflash;
         sopt.has_dmtp    = has_dmtp;
+        // qwengine-fast: QWENGINE_DMTP_FP8=1 stores the drafter's full-context layer as FP8.
+        if (const char* e = std::getenv("QWENGINE_DMTP_FP8")) sopt.dmtp_fp8 = has_dmtp && std::atoi(e) != 0;
+        if (sopt.dmtp_fp8) spdlog::info("DMTP full-context cache: FP8 E4M3 + per-(token, head) scales");
         state_           = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;

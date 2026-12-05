@@ -27,6 +27,7 @@ struct Layout {
   std::array<std::size_t, kQsaCaches> kv{}, indexer{};
   std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
   std::size_t dmtp_ring = 0, dmtp_ring_bytes = 0, dmtp_full_k = 0, dmtp_full_v = 0, dmtp_full_bytes = 0;
+  std::size_t dmtp_full_scales = 0, dmtp_full_scale_bytes = 0;
   std::size_t gdn_pool_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
 };
 
@@ -59,9 +60,14 @@ Layout layout(const StateOptions& o) {
     l.dmtp_ring_bytes = std::size_t(kernels::kDmtpLayers - 1) * 2 * kernels::kDmtpRing * row;
     off = align_up(off + l.dmtp_ring_bytes);
     // Position-addressed full-attention planes last, so position_regions stays in address order.
-    l.dmtp_full_bytes = std::size_t(cap) * row;
+    // FP8: one E4M3 byte per element, plus FP32 scales [cap][4] (k0 k1 v0 v1).
+    l.dmtp_full_bytes = std::size_t(cap) * (o.dmtp_fp8 ? std::size_t(kernels::kDmtpKvDim) : row);
     l.dmtp_full_k = off; off = align_up(off + l.dmtp_full_bytes);
     l.dmtp_full_v = off; off = align_up(off + l.dmtp_full_bytes);
+    if (o.dmtp_fp8) {
+      l.dmtp_full_scale_bytes = std::size_t(cap) * 4 * sizeof(float);
+      l.dmtp_full_scales = off; off = align_up(off + l.dmtp_full_scale_bytes);
+    }
   }
   l.total = off;
   return l;
@@ -87,6 +93,7 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
     const std::size_t per_token = l.dmtp_full_bytes / std::size_t(cap);
     regions.push_back({l.dmtp_full_k, l.dmtp_full_bytes, per_token});
     regions.push_back({l.dmtp_full_v, l.dmtp_full_bytes, per_token});
+    if (options.dmtp_fp8) regions.push_back({l.dmtp_full_scales, l.dmtp_full_scale_bytes, 4 * sizeof(float)});
   }
   return regions;
 }
@@ -144,6 +151,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     }
     dmtp_k_[kernels::kDmtpLayers - 1] = reinterpret_cast<__nv_bfloat16*>(base + l.dmtp_full_k);
     dmtp_v_[kernels::kDmtpLayers - 1] = reinterpret_cast<__nv_bfloat16*>(base + l.dmtp_full_v);
+    if (options.dmtp_fp8) dmtp_full_scales_ = reinterpret_cast<float*>(base + l.dmtp_full_scales);
   }
 }
 

@@ -52,11 +52,13 @@ inline constexpr float kDmtpMlpClip            = 1000.0f;
 // Rows t in [min_row, T) are written; `kv_raw` row 0 is row `min_row`.
 // Prefill (`pos0_dev == nullptr`): position `pos0_host + t`.
 // Verify: position `*pos0_dev + t`, only rows t < *valid_count_dev.
+// `fp8_scales` non-null (qwengine-fast): the cache is E4M3 bytes [slots][2][256] (k_cache / v_cache
+// reinterpreted) with FP32 scales [slots][4] = k0 k1 v0 v1, scale = amax / 448 per (token, head).
 void dmtp_ctx_kv_write(const __nv_bfloat16* kv_raw, const float* k_norm,
                        const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                        std::int32_t T, std::int32_t min_row, std::int32_t pos0_host,
                        std::int32_t cache_mask, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-                       cudaStream_t stream);
+                       cudaStream_t stream, float* fp8_scales = nullptr);
 
 // T1 for the next block from the MTP head's top 16 (`vals` / `ids` descending): greedy = ids[0]
 // (dist->n = 0); sampled = draw from softmax(vals / temperature) (dist: n = 16, ids, probs).
@@ -82,13 +84,14 @@ void dmtp_qk_norm_rope(const __nv_bfloat16* qkvg, const float* q_norm, const flo
 // Non-causal GQA attention of the B block queries (position *frontier + j) over the context cache
 // and the B block keys. Context keys p < frontier are visible when lookback < 0 (full) or
 // p >= frontier + j - lookback. attn_out[j][h] = bf16(attention) * sigmoid(gate[j][h]), gate =
-// qkvg + 4096 (row stride 9216). `splits` <= kDmtpFullSplits.
+// qkvg + 4096 (row stride 9216). `splits` <= kDmtpFullSplits. `cache_scales` non-null: the context
+// cache is the FP8 layout of dmtp_ctx_kv_write.
 void dmtp_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                     const __nv_bfloat16* v_block, const __nv_bfloat16* k_cache,
                     const __nv_bfloat16* v_cache, const std::int32_t* frontier_dev, std::int32_t B,
                     std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
                     const __nv_bfloat16* qkvg, __nv_bfloat16* attn_out, float* split_ws,
-                    cudaStream_t stream);
+                    cudaStream_t stream, const float* cache_scales = nullptr);
 
 // Same contract on CUDA cores (FP32 per-key online softmax): the validation reference for the
 // tensor-core path above.
