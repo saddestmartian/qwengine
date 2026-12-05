@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
+#include "kernels/dflash/dmtp.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
@@ -66,6 +67,95 @@ std::size_t g_cursor = 0;
 int32_t profile_token(std::size_t offset) {
     if (g_ids.empty()) return 100;
     return g_ids[(g_cursor + offset) % g_ids.size()];
+}
+
+// qwengine-fast: DMTP draft stages (context K/V of T verify rows, the whole draft, and the
+// block attention alone: full-context layer 4 and one sliding layer).
+void profile_dmtp_stages(ModelRuntime& rt, int32_t T, Timer& timer, std::map<std::string, double>& us) {
+    cudaStream_t s = rt.stream();
+    Workspace& ws  = rt.ws();
+    ModelState& st = rt.state();
+    Forward& fwd   = rt.forward();
+    static k::SamplingConfig* cfg_dev        = nullptr;
+    static int32_t* drafts_dev               = nullptr;
+    static k::DraftDistribution* dists_dev   = nullptr;
+    if (cfg_dev == nullptr) {
+        k::SamplingConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_p       = 0.95f;
+        cfg.seed        = 1;
+        CUDA_CHECK(cudaMalloc(&cfg_dev, sizeof(cfg)));
+        CUDA_CHECK(cudaMemcpy(cfg_dev, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&drafts_dev, sizeof(int32_t) * kStepMaxTokens));
+        CUDA_CHECK(cudaMalloc(&dists_dev, sizeof(k::DraftDistribution) * kStepMaxTokens));
+    }
+    const int32_t h_anchor = profile_token(0), h_pos0 = rt.position();
+    CUDA_CHECK(cudaMemcpy(ws.tokens, &h_anchor, 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ws.positions, &h_pos0, 4, cudaMemcpyHostToDevice));
+    us["29_dmtp_ctx_mat"] += timer.measure_us(s, [&] {
+        fwd.dmtp_context_materialize(T, ws.positions, nullptr, 0, s);
+    });
+    us["30_dmtp_draft_total"] += timer.measure_us(s, [&] {
+        fwd.dmtp_draft(ws.mix, ws.tokens, ws.positions, nullptr, nullptr, cfg_dev, drafts_dev,
+                       dists_dev, s);
+    });
+    constexpr int32_t B    = k::kDmtpBlock;
+    // Tensor-core attention vs the CUDA-core reference on the same (last block layer) inputs.
+    static bool checked = false;
+    if (!checked) {
+        checked = true;
+        const std::size_t n = std::size_t(B) * k::kDmtpQHeads * k::kDmtpHeadDim;
+        std::vector<__nv_bfloat16> ref(n), got(n);
+        for (int layer : {4, 0}) {
+            const bool full     = layer == 4;
+            const int32_t look  = full ? -1 : k::kDmtpRing;
+            const int32_t mask  = full ? 0x7fffffff : k::kDmtpRing - 1;
+            const int32_t split = full ? k::kDmtpFullSplits : k::kDmtpSwaSplits;
+            k::dmtp_attention_reference(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(layer), st.dmtp_v(layer),
+                                        ws.dmtp_frontier, B, look, mask, split, ws.dmtp_qkvg,
+                                        ws.dmtp_attn, ws.dmtp_attn_ws, s);
+            CUDA_CHECK(cudaMemcpyAsync(ref.data(), ws.dmtp_attn, n * 2, cudaMemcpyDeviceToHost, s));
+            k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(layer), st.dmtp_v(layer),
+                              ws.dmtp_frontier, B, look, mask, split, ws.dmtp_qkvg, ws.dmtp_attn,
+                              ws.dmtp_attn_ws, s);
+            CUDA_CHECK(cudaMemcpyAsync(got.data(), ws.dmtp_attn, n * 2, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            double max_diff = 0.0, max_ref = 0.0, sum_diff = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double a = __bfloat162float(ref[i]), b = __bfloat162float(got[i]);
+                max_diff = std::max(max_diff, std::abs(a - b));
+                max_ref  = std::max(max_ref, std::abs(a));
+                sum_diff += std::abs(a - b);
+            }
+            std::cout << "dmtp attention check layer " << layer << ": max |diff| " << max_diff
+                      << " mean |diff| " << sum_diff / double(n) << " max |ref| " << max_ref << '\n';
+        }
+    }
+    constexpr int kRepeats = 50;  // back-to-back launches: per-launch cost without event overhead
+    us["31_dmtp_attn_full_L4_per"] += timer.measure_us(s, [&] {
+        for (int r = 0; r < kRepeats; ++r) {
+            k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(4), st.dmtp_v(4),
+                              ws.dmtp_frontier, B, -1, 0x7fffffff, k::kDmtpFullSplits, ws.dmtp_qkvg,
+                              ws.dmtp_attn, ws.dmtp_attn_ws, s);
+        }
+    }) / kRepeats;
+    us["32_dmtp_attn_swa_L0_per"] += timer.measure_us(s, [&] {
+        for (int r = 0; r < kRepeats; ++r) {
+            k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(0), st.dmtp_v(0),
+                              ws.dmtp_frontier, B, k::kDmtpRing, k::kDmtpRing - 1, k::kDmtpSwaSplits,
+                              ws.dmtp_qkvg, ws.dmtp_attn, ws.dmtp_attn_ws, s);
+        }
+    }) / kRepeats;
+    us["34_dmtp_draft_per"] += timer.measure_us(s, [&] {
+        for (int r = 0; r < 10; ++r) {
+            fwd.dmtp_draft(ws.mix, ws.tokens, ws.positions, nullptr, nullptr, cfg_dev, drafts_dev,
+                           dists_dev, s);
+        }
+    }) / 10;
+    us["33_dmtp_lm_head_1+6"] += timer.measure_us(s, [&] {
+        fwd.lm_head(ws.mix, 1, ws.logits, s);
+        fwd.lm_head(ws.dmtp_out + k::kDmtpHidden, k::kDmtpScored, ws.logits, s);
+    });
 }
 
 void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
@@ -319,6 +409,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                ws.linear_ws_bytes, s);
             });
         }
+        if (rt.has_dmtp()) profile_dmtp_stages(rt, T, timer, us);
         if (rt.options().mtp) {
             us["18_mtp_layer_x3"] += timer.measure_us(s, [&] {
                 StepIo mio = io;
@@ -382,7 +473,9 @@ int main(int argc, char** argv) {
         opt.max_context = std::max<std::int32_t>(opt.max_context, ctx_pos + 1024);
 
         ModelRuntime rt(opt);
-        StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());
+        const bool block_draft = rt.has_dflash() || rt.has_dmtp();
+        StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp && !rt.has_dmtp(), false,
+                          block_draft);
 
         // Prefill `ctx_pos` tokens (real text cycled from --prompt-ids, else token 100)
         std::vector<int32_t> prompt(std::size_t(ctx_pos), 100);
@@ -411,8 +504,8 @@ int main(int argc, char** argv) {
                   << "CUDA-graph T=1 decode: " << (sum_t1 / 40.0 * 1e6) << " us/step ("
                   << (40.0 / sum_t1) << " tok/s)\n";
 
-        if (rt.options().mtp || rt.has_dflash()) {
-            const char* tag = rt.has_dflash() ? "DFlash2" : "MTP";
+        if (rt.options().mtp || block_draft) {
+            const char* tag = rt.has_dmtp() ? "DMTP" : rt.has_dflash() ? "DFlash2" : "MTP";
             auto measure_width = [&](int drafts) {
                 std::vector<int32_t> d(std::size_t(drafts), 100);
                 auto next_drafts = [&] {
@@ -438,7 +531,7 @@ int main(int argc, char** argv) {
             measure_width(2);
             measure_width(3);
             measure_width(4);
-            if (rt.has_dflash()) {
+            if (block_draft) {
                 measure_width(5);
                 measure_width(6);
                 measure_width(7);
@@ -448,8 +541,8 @@ int main(int argc, char** argv) {
         // 2. Stage-by-stage breakdown
         rt.reset_sequence();
         rt.prefill(prompt);
-        profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
-        if (!rt.has_dflash()) {
+        profile_step_breakdown(rt, block_draft ? 8 : 1, iters);
+        if (!block_draft) {
             rt.reset_sequence();
             rt.prefill(prompt);
             profile_step_breakdown(rt, 4, iters);

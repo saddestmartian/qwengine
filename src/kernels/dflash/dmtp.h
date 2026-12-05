@@ -36,8 +36,8 @@ inline constexpr std::int32_t kDmtpBlock       = 8;
 inline constexpr std::int32_t kDmtpScored      = 6;       // block rows 1..6 propose slots 2..7
 inline constexpr std::int32_t kDmtpMaskBase    = 248280;  // slot s >= 2 holds 248280 + s - 1
 inline constexpr std::int32_t kDmtpRing        = 2048;    // sliding layers: lookback 2048
-inline constexpr std::int32_t kDmtpSwaSplits   = 16;
-inline constexpr std::int32_t kDmtpFullSplits  = 128;
+inline constexpr std::int32_t kDmtpSwaSplits   = 64;
+inline constexpr std::int32_t kDmtpFullSplits  = 170;  // RTX 5090 SMs: 2 CTAs/SM x 2 KV heads
 inline constexpr std::int32_t kDmtpSplitStride = kDmtpHeadDim + 4;  // o[256], m, l, pad
 inline constexpr float kDmtpMlpClip            = 1000.0f;
 
@@ -89,6 +89,15 @@ void dmtp_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                     std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
                     const __nv_bfloat16* qkvg, __nv_bfloat16* attn_out, float* split_ws,
                     cudaStream_t stream);
+
+// Same contract on CUDA cores (FP32 per-key online softmax): the validation reference for the
+// tensor-core path above.
+void dmtp_attention_reference(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
+                              const __nv_bfloat16* v_block, const __nv_bfloat16* k_cache,
+                              const __nv_bfloat16* v_cache, const std::int32_t* frontier_dev,
+                              std::int32_t B, std::int32_t lookback, std::int32_t cache_mask,
+                              std::int32_t splits, const __nv_bfloat16* qkvg,
+                              __nv_bfloat16* attn_out, float* split_ws, cudaStream_t stream);
 
 // Side-1 grouped conv of `sub_out` BF16 [B][2048] (coefficients from proj_out [B][512] and
 // base_kernel [2][2][2048]), rounded to BF16 and clamped to +-clip (clip <= 0: none), then the

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace qwengine::serve {
 namespace {
@@ -37,6 +38,8 @@ struct CompletionTimings {
     double predicted_per_second    = 0.0;
     std::uint64_t draft_n          = 0;
     std::uint64_t draft_n_accepted = 0;
+    std::uint64_t draft_rounds     = 0;
+    std::vector<std::uint64_t> draft_accepted_per_position;
 };
 
 double finite_nonnegative(double value) {
@@ -85,18 +88,23 @@ Json timings_json(const CompletionTimings& timings) {
     if (timings.draft_n != 0) {
         output["draft_n"]          = timings.draft_n;
         output["draft_n_accepted"] = timings.draft_n_accepted;
+        output["draft_rounds"]     = timings.draft_rounds;
+        output["draft_accepted_per_position"] = timings.draft_accepted_per_position;
     }
     return output;
 }
 
 CompletionTimings outcome_timings(const GenerationOutcome& outcome) {
-    return make_completion_timings(
+    CompletionTimings timings = make_completion_timings(
         static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens)),
         outcome.metrics.reused_prompt_tokens,
         static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)),
         outcome.metrics.prompt_wall_seconds * 1000.0,
         outcome.metrics.generation_wall_seconds * 1000.0, outcome.metrics.speculative_draft_tokens,
         outcome.metrics.speculative_accepted_tokens);
+    timings.draft_rounds                = outcome.metrics.speculative_rounds;
+    timings.draft_accepted_per_position = outcome.metrics.speculative_accepted_per_position;
+    return timings;
 }
 
 CompletionTimings observation_timings(std::uint32_t prompt_tokens, std::uint32_t cached_tokens,

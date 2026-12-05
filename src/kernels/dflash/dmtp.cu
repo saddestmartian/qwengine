@@ -1,7 +1,12 @@
 #include "kernels/dflash/dmtp.h"
 
 #include "core/device.h"
+#include "kernels/common/math.cuh"
+#include "kernels/common/memory.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/warp.cuh"
+
+#include <climits>
 #include "kernels/head/sampling_device.cuh"
 
 #include <cmath>
@@ -436,6 +441,280 @@ __launch_bounds__(32) __global__
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Tensor-core block attention. Per KV head the 8 block queries x 8 query heads form 64 rows
+// (row = j * 8 + h); warp w owns rows 16w..16w+15 (queries 2w, 2w+1). One CTA per (split, KV
+// head) streams 16-key chunks of K/V through a 2-stage cp.async pipeline: S = Q K^T (BF16 MMA,
+// FP32 accumulate), masked online softmax in exp2 units, O += P V with P (BF16) taken straight
+// from the score fragments.
+
+constexpr int kMmaWarps     = 4;
+constexpr int kMmaThreads   = kMmaWarps * 32;
+constexpr int kGroupHeads   = kDmtpQHeads / kDmtpKvHeads;  // 8
+constexpr int kMmaRows      = kDmtpBlock * kGroupHeads;    // 64
+constexpr int kChunk        = 16;
+constexpr int kSmemStride   = kDmtpHeadDim + 8;  // halves per row: conflict-free ldmatrix
+constexpr float kScaleLog2e = 0.0625f * 1.4426950408889634f;
+constexpr float kLn2        = 0.6931471805599453f;
+static_assert(2 * 2 * kChunk <= kMmaRows, "two K/V stages fit in the Q staging rows");
+
+__device__ __forceinline__ void dmtp_load_chunk(__nv_bfloat16* sk, __nv_bfloat16* sv,
+                                                const __nv_bfloat16* __restrict__ k_block,
+                                                const __nv_bfloat16* __restrict__ v_block,
+                                                const __nv_bfloat16* __restrict__ k_cache,
+                                                const __nv_bfloat16* __restrict__ v_cache,
+                                                std::int32_t p0, std::int32_t k_end,
+                                                std::int32_t frontier, std::int32_t cache_mask,
+                                                int kvh) {
+    for (int i = static_cast<int>(threadIdx.x); i < kChunk * 32; i += kMmaThreads) {
+        const int key            = i >> 5;
+        const int part           = i & 31;
+        const std::int32_t p     = p0 + key;
+        const int col            = kvh * kDmtpHeadDim + part * 8;
+        const __nv_bfloat16* kp  = k_cache;
+        const __nv_bfloat16* vp  = v_cache;
+        int bytes                = 0;  // keys past the split: zero-filled (P = 0 never meets NaN)
+        if (p < k_end) {
+            bytes = 16;
+            if (p < frontier) {
+                const std::int64_t off = static_cast<std::int64_t>(p & cache_mask) * kDmtpKvDim + col;
+                kp = k_cache + off;
+                vp = v_cache + off;
+            } else {
+                const std::int64_t off = static_cast<std::int64_t>(p - frontier) * kDmtpKvDim + col;
+                kp = k_block + off;
+                vp = v_block + off;
+            }
+        }
+        cp_async_zfill<16, Cache::cg>(sk + key * kSmemStride + part * 8, kp, bytes);
+        cp_async_zfill<16, Cache::cg>(sv + key * kSmemStride + part * 8, vp, bytes);
+    }
+    cp_commit();
+}
+
+__launch_bounds__(kMmaThreads, 2) __global__
+    void dmtp_attn_mma_kernel(const __nv_bfloat16* __restrict__ q,
+                              const __nv_bfloat16* __restrict__ k_block,
+                              const __nv_bfloat16* __restrict__ v_block,
+                              const __nv_bfloat16* __restrict__ k_cache,
+                              const __nv_bfloat16* __restrict__ v_cache,
+                              const std::int32_t* __restrict__ frontier_dev, std::int32_t B,
+                              std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
+                              float* __restrict__ split_ws) {
+    __shared__ __align__(16) __nv_bfloat16 smem[kMmaRows * kSmemStride];
+    const int split  = static_cast<int>(blockIdx.x);
+    const int kvh    = static_cast<int>(blockIdx.y);
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp   = thread >> 5;
+    const int lane   = thread & 31;
+    const int g      = lane >> 2;
+    const int c      = lane & 3;
+
+    // Split range: whole chunks of the [lo_all, frontier + B) key range.
+    const std::int32_t frontier = *frontier_dev;
+    const std::int32_t lo_all   = lookback < 0 ? 0 : max(0, frontier - lookback);
+    const std::int32_t end_all  = frontier + B;
+    const std::int32_t chunks   = (end_all - lo_all + kChunk - 1) / kChunk;
+    const std::int32_t per      = (chunks + splits - 1) / splits;
+    const std::int32_t k_begin  = lo_all + split * per * kChunk;
+    const std::int32_t k_end    = min(end_all, k_begin + per * kChunk);
+    auto out_ptr = [&](int j, int h) {
+        return split_ws +
+               ((static_cast<std::int64_t>(j) * kDmtpQHeads + kvh * kGroupHeads + h) * splits + split) *
+                   kDmtpSplitStride;
+    };
+    if (k_begin >= k_end) {
+        if (thread < kMmaRows && (thread >> 3) < B) {
+            float* out              = out_ptr(thread >> 3, thread & 7);
+            out[kDmtpHeadDim]       = -INFINITY;
+            out[kDmtpHeadDim + 1]   = 0.0f;
+        }
+        return;
+    }
+
+    // Q rows -> registers (A fragments, 16 k-steps); rows of queries j >= B are zero.
+    for (int i = thread; i < kMmaRows * 32; i += kMmaThreads) {
+        const int row = i >> 5;
+        const int j   = row >> 3;
+        uint4 v       = make_uint4(0u, 0u, 0u, 0u);
+        if (j < B) {
+            v = load_vec<uint4>(q + (static_cast<std::int64_t>(j) * kDmtpQHeads + kvh * kGroupHeads + (row & 7)) *
+                                        kDmtpHeadDim + (i & 31) * 8);
+        }
+        store_vec(smem + row * kSmemStride + (i & 31) * 8, v);
+    }
+    __syncthreads();
+    unsigned qa[kDmtpHeadDim / 16][4];
+#pragma unroll
+    for (int ks = 0; ks < kDmtpHeadDim / 16; ++ks) {
+        const int offset = (warp * 16 + (lane & 15)) * kSmemStride + ks * 16 + (lane >> 4) * 8;
+        ldmatrix_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], smem_addr(smem + offset));
+    }
+    __syncthreads();
+
+    const int j0              = warp * 2;  // query of rows g; rows g + 8 belong to j0 + 1
+    const std::int32_t vis0   = lookback < 0 ? INT_MIN : frontier + j0 - lookback;
+    const std::int32_t vis1   = lookback < 0 ? INT_MIN : frontier + j0 + 1 - lookback;
+    float o[kDmtpHeadDim / 8][4] = {};
+    float m_run[2] = {-INFINITY, -INFINITY};
+    float l_run[2] = {0.0f, 0.0f};
+
+    const int nchunks = (k_end - k_begin + kChunk - 1) / kChunk;
+    auto stage_k      = [&](int st) { return smem + st * 2 * kChunk * kSmemStride; };
+    dmtp_load_chunk(stage_k(0), stage_k(0) + kChunk * kSmemStride, k_block, v_block, k_cache, v_cache,
+                    k_begin, k_end, frontier, cache_mask, kvh);
+    for (int ch = 0; ch < nchunks; ++ch) {
+        if (ch + 1 < nchunks) {
+            __nv_bfloat16* nk = stage_k((ch + 1) & 1);
+            dmtp_load_chunk(nk, nk + kChunk * kSmemStride, k_block, v_block, k_cache, v_cache,
+                            k_begin + (ch + 1) * kChunk, k_end, frontier, cache_mask, kvh);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        const __nv_bfloat16* sk = stage_k(ch & 1);
+        const __nv_bfloat16* sv = sk + kChunk * kSmemStride;
+
+        float s[2][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < kDmtpHeadDim / 16; ks += 2) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3,
+                            smem_addr(sk + (nt * 8 + (lane & 7)) * kSmemStride + ks * 16 + (lane >> 3) * 8));
+                mma_bf16(s[nt][0], s[nt][1], s[nt][2], s[nt][3], qa[ks][0], qa[ks][1], qa[ks][2],
+                         qa[ks][3], b0, b1);
+                mma_bf16(s[nt][0], s[nt][1], s[nt][2], s[nt][3], qa[ks + 1][0], qa[ks + 1][1],
+                         qa[ks + 1][2], qa[ks + 1][3], b2, b3);
+            }
+        }
+
+        // Mask + scale (log2 units), then the online softmax of rows g (r = 0) and g + 8 (r = 1).
+        const std::int32_t p0 = k_begin + ch * kChunk;
+        float mx[2]           = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const std::int32_t p = p0 + nt * 8 + 2 * c + e;
+                const bool ok        = p < k_end;
+                const bool ctx       = p < frontier;
+                s[nt][e]     = ok && (!ctx || p >= vis0) ? s[nt][e] * kScaleLog2e : -INFINITY;
+                s[nt][2 + e] = ok && (!ctx || p >= vis1) ? s[nt][2 + e] * kScaleLog2e : -INFINITY;
+                mx[0]        = fmaxf(mx[0], s[nt][e]);
+                mx[1]        = fmaxf(mx[1], s[nt][2 + e]);
+            }
+        }
+        float alpha[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+            const float m_new = fmaxf(m_run[r], mx[r]);
+            const float m_use = m_new == -INFINITY ? 0.0f : m_new;
+            alpha[r]          = exp2f(m_run[r] - m_use);
+            float sum         = 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float& v = s[nt][2 * r + e];
+                    v        = exp2f(v - m_use);
+                    sum += v;
+                }
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            l_run[r] = l_run[r] * alpha[r] + sum;
+            m_run[r] = m_new;
+        }
+#pragma unroll
+        for (int n = 0; n < kDmtpHeadDim / 8; ++n) {
+            o[n][0] *= alpha[0];
+            o[n][1] *= alpha[0];
+            o[n][2] *= alpha[1];
+            o[n][3] *= alpha[1];
+        }
+        const unsigned a0 = pack_bf16x2(s[0][0], s[0][1]);
+        const unsigned a1 = pack_bf16x2(s[0][2], s[0][3]);
+        const unsigned a2 = pack_bf16x2(s[1][0], s[1][1]);
+        const unsigned a3 = pack_bf16x2(s[1][2], s[1][3]);
+#pragma unroll
+        for (int np = 0; np < kDmtpHeadDim / 16; ++np) {
+            const int key = (lane & 7) + (((lane >> 3) & 1) << 3);
+            const int dim = np * 16 + ((lane >> 4) << 3);
+            unsigned b0, b1, b2, b3;
+            ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kSmemStride + dim));
+            mma_bf16(o[2 * np][0], o[2 * np][1], o[2 * np][2], o[2 * np][3], a0, a1, a2, a3, b0, b1);
+            mma_bf16(o[2 * np + 1][0], o[2 * np + 1][1], o[2 * np + 1][2], o[2 * np + 1][3], a0, a1,
+                     a2, a3, b2, b3);
+        }
+        __syncthreads();  // this stage's reads are done before the next prefetch overwrites it
+    }
+
+    // Partials: O (unnormalized), m in natural-log units (the merge uses exp), l.
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int j = j0 + r;
+        if (j >= B) continue;
+        float* out = out_ptr(j, g);
+#pragma unroll
+        for (int n = 0; n < kDmtpHeadDim / 8; ++n) {
+            store_vec(out + n * 8 + 2 * c, make_float2(o[n][2 * r], o[n][2 * r + 1]));
+        }
+        if (c == 0) {
+            out[kDmtpHeadDim]     = m_run[r] * kLn2;
+            out[kDmtpHeadDim + 1] = l_run[r];
+        }
+    }
+}
+
+// Split merge: one CTA per (query head, block row), thread d owns output dim d; warp 0 forms the
+// split weights once, then every dim accumulates the live splits.
+__launch_bounds__(kDmtpHeadDim) __global__
+    void dmtp_attn_merge_wide_kernel(const float* __restrict__ split_ws, std::int32_t splits,
+                                     const __nv_bfloat16* __restrict__ qkvg,
+                                     __nv_bfloat16* __restrict__ attn_out) {
+    __shared__ float weight[kDmtpFullSplits];
+    __shared__ float inv_total;
+    const int h = static_cast<int>(blockIdx.x);
+    const int j = static_cast<int>(blockIdx.y);
+    const int t = static_cast<int>(threadIdx.x);
+    const float* base =
+        split_ws + (static_cast<std::int64_t>(j) * kDmtpQHeads + h) * splits * kDmtpSplitStride;
+    if (t < 32) {
+        float m_max = -INFINITY;
+        for (int s = t; s < splits; s += 32) {
+            const float* p = base + static_cast<std::int64_t>(s) * kDmtpSplitStride;
+            if (p[kDmtpHeadDim + 1] > 0.0f) m_max = fmaxf(m_max, p[kDmtpHeadDim]);
+        }
+        m_max       = warp_max(m_max);
+        float l_tot = 0.0f;
+        for (int s = t; s < splits; s += 32) {
+            const float* p = base + static_cast<std::int64_t>(s) * kDmtpSplitStride;
+            const float ls = p[kDmtpHeadDim + 1];
+            const float w  = ls > 0.0f ? __expf(p[kDmtpHeadDim] - m_max) : 0.0f;
+            weight[s]      = w;
+            l_tot          = fmaf(ls, w, l_tot);
+        }
+        l_tot = warp_sum(l_tot);
+        if (t == 0) inv_total = 1.0f / l_tot;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float w = weight[s];
+        if (w != 0.0f) acc = fmaf(base[static_cast<std::int64_t>(s) * kDmtpSplitStride + t], w, acc);
+    }
+    const float a    = bf16_round(acc * inv_total);
+    const float gate = __bfloat162float(
+        qkvg[static_cast<std::int64_t>(j) * kDmtpQkvgRows + kDmtpQDim + h * kDmtpHeadDim + t]);
+    attn_out[(static_cast<std::int64_t>(j) * kDmtpQHeads + h) * kDmtpHeadDim + t] =
+        __float2bfloat16(a * (1.0f / (1.0f + __expf(-gate))));
+}
+
+// ---------------------------------------------------------------------------
 // 6. Side-1 conv + clamp + hyper-connection combine
 
 __global__ void dmtp_conv_finish_combine_kernel(const __nv_bfloat16* __restrict__ sub_out,
@@ -528,6 +807,22 @@ void dmtp_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                     std::int32_t lookback, std::int32_t cache_mask, std::int32_t splits,
                     const __nv_bfloat16* qkvg, __nv_bfloat16* attn_out, float* split_ws,
                     cudaStream_t stream) {
+    if (B < 1 || B > kDmtpBlock) throw std::invalid_argument("dmtp_attention: B must be 1..8");
+    if (splits < 1 || splits > kDmtpFullSplits) throw std::invalid_argument("dmtp_attention: splits");
+    dmtp_attn_mma_kernel<<<dim3(unsigned(splits), kDmtpKvHeads), kMmaThreads, 0, stream>>>(
+        q, k_block, v_block, k_cache, v_cache, frontier_dev, B, lookback, cache_mask, splits, split_ws);
+    CUDA_CHECK(cudaGetLastError());
+    dmtp_attn_merge_wide_kernel<<<dim3(kDmtpQHeads, unsigned(B)), kDmtpHeadDim, 0, stream>>>(
+        split_ws, splits, qkvg, attn_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dmtp_attention_reference(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
+                              const __nv_bfloat16* v_block, const __nv_bfloat16* k_cache,
+                              const __nv_bfloat16* v_cache, const std::int32_t* frontier_dev,
+                              std::int32_t B, std::int32_t lookback, std::int32_t cache_mask,
+                              std::int32_t splits, const __nv_bfloat16* qkvg,
+                              __nv_bfloat16* attn_out, float* split_ws, cudaStream_t stream) {
     if (B < 1 || B > kDmtpBlock) throw std::invalid_argument("dmtp_attention: B must be 1..8");
     if (splits < 1 || splits > kDmtpFullSplits) throw std::invalid_argument("dmtp_attention: splits");
     dmtp_attn_split_kernel<<<dim3(unsigned(splits), kDmtpKvHeads), 256, 0, stream>>>(
