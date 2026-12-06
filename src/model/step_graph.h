@@ -25,8 +25,12 @@ struct StepResult {
   int32_t accepted = 0;  // accepted drafts
   int32_t mtp_drafts[kStepMaxTokens] = {};
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
+  float mtp_conf[kStepMaxTokens] = {};  // qwengine-fast: q of each draft (DFlash/DMTP), else 0
+  float mtp_conf_expected[kStepMaxTokens] = {};  // qwengine-fast: sum_x q(x)^2 of each proposal
   float target_gap[kStepMaxTokens] = {};  // populated only with logit diagnostics enabled
   double seconds = 0;    // launch -> outputs available
+  double gpu_seconds = 0;  // graph on the GPU (QWENGINE_ABLATE bit 16 only)
+  double host_prep_seconds = 0;  // PLE gather before launch (QWENGINE_ABLATE bit 16 only)
   [[nodiscard]] std::span<const int32_t> tokens() const { return {licensed, std::size_t(count)}; }
 };
 
@@ -65,6 +69,8 @@ class StepRunner {
  private:
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
+  void enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0_dev,
+                    const int32_t* add_count_dev, cudaStream_t s);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
   void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,
@@ -75,9 +81,19 @@ class StepRunner {
   bool use_graphs_;
   bool mtp_;
   bool dflash_;
+  bool dmtp_;  // dflash_ with a DMTP checkpoint: MTP head T1 + HC block drafts
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
   int32_t bg_fold_ctas_ = 128;
+  // Diagnostic only (qwengine-profile round decomposition; outputs are wrong when set):
+  // QWENGINE_ABLATE bitmask read at construction.
+  static constexpr int kAblateSkipDraft       = 1;
+  static constexpr int kAblateSkipMaterialize = 2;
+  static constexpr int kAblateSerialFold      = 4;
+  static constexpr int kAblateSkipFold        = 8;
+  static constexpr int kAblateGpuTime         = 16;  // outputs stay valid
+  int ablate_ = 0;
+  cudaEvent_t gpu_t0_ = nullptr, gpu_t1_ = nullptr;
   DeviceBuffer dev_;
   MappedHostBuffer host_;  // StepInDev, then StepOutDev
   StepInDev* in_dev_ = nullptr;

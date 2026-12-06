@@ -312,25 +312,28 @@ __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
 // A single CTA walking ~25K scores several times is instruction bound, so the common path touches
 // every score once: 512 evenly spaced samples give a conservative threshold t (the r-th largest
 // sample, r sized so ~2x512 scores are expected at or above it), one pass compacts the scores >= t
-// into shared memory, and the exact radix select, tie-break and ordering run on those candidates.
-// Whenever at least 512 scores are >= t the top 512 are all candidates, so the result is exact;
-// if fewer than 512 land there, a warp's 256-slot segment overflows, or nb > 65536 (contexts above
-// 256K), the CTA falls back to a radix select over all scores with an order-preserving emission.
+// into one shared candidate list (each warp reserves its slots with one shared atomic per step, so
+// candidates land in arbitrary order and nothing below depends on it), and the exact radix select,
+// tie-break and ascending emission run on those candidates. Whenever at least 512 scores are >= t
+// the top 512 are all candidates, so the result is exact. Emission walks the block ids in windows
+// of 65536 (one shared bitmap each). If fewer than 512 or more than 4096 scores are >= t, the CTA
+// falls back to a radix select over all scores with an order-preserving emission.
 // ---------------------------------------------------------------------------------------------
 constexpr int kSelectThreads = 512;
 constexpr int kSelectWarps   = kSelectThreads / 32;
 constexpr int kCandidates    = 4096;
 constexpr int kSelectBatch   = 8;  // independent loads in flight per thread
 
-constexpr int kWarpCandidates = kCandidates / kSelectWarps;  // per-warp compaction segment
-constexpr int kBitmapWords    = 2048;  // ascending emission via a block bitmap: nb <= 65536
+constexpr int kBitmapWords      = 2048;  // ascending emission: one window = 65536 block ids
+constexpr int kCandPerThread   = kCandidates / kSelectThreads;
 
 struct SelectShared {
     int histogram[256];
     int digit[3];
     std::uint32_t sample[kSelectThreads];
-    std::uint32_t cand_key[kCandidates];  // warp w fills [w*256, w*256 + n_w); the rest key 0
-    int cand_id[kCandidates];
+    std::uint32_t cand_key[kCandidates];  // [0, cand_count) in arbitrary order
+    int cand_id[kCandidates];             // taken candidates keep their id, the rest -1 (emission)
+    int cand_count;
     unsigned bitmap[kBitmapWords];
     int warp_count[kSelectWarps + 1];
     int warp_gt[kSelectWarps];
@@ -413,6 +416,7 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected,
     std::int32_t* __restrict__ counts) {
     static_assert(kSelectThreads * 4 == kBitmapWords, "four bitmap words per thread");
+    static_assert(kCandPerThread * kSelectThreads == kCandidates, "whole candidates per thread");
     __shared__ SelectShared sh;
     pdl_trigger();
     pdl_wait();
@@ -442,13 +446,10 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
         threshold = radix_select(rank, [&](auto&& fn) { fn(sh.sample[thread], true); }, sh).prefix;
     }
 
-    // ---- Compact the candidates (key >= threshold) into per-warp segments: no shared atomics.
-    // Unused slots keep key 0, below every score key (scores are >= +0, key >= 0x80000000), so
-    // with >= 512 real candidates they can never reach the selection.
-    for (int i = thread; i < kCandidates; i += kSelectThreads) sh.cand_key[i] = 0u;
+    // ---- Compact the candidates (key >= threshold) into the shared list.
+    if (thread == 0) sh.cand_count = 0;
     __syncthreads();
     // Rows are padded to a multiple of 4 floats: lane loads 4 consecutive scores per access.
-    int warp_found = 0;
     const int vectors = (nb + 3) / 4;
     for (int base = warp * 32; base < vectors; base += kSelectThreads * kSelectBatch) {
         float4 v[kSelectBatch];
@@ -457,95 +458,123 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
             const int vi = base + j * kSelectThreads + lane;
             v[j]         = vi < vectors ? load_vec<float4>(row + 4 * vi) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
+        // Count the batch's candidates (one shared atomic reserves the warp's slots), then write.
+        int batch = 0;
 #pragma unroll
         for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi       = base + j * kSelectThreads + lane;
-            const float e[4]   = {v[j].x, v[j].y, v[j].z, v[j].w};
+            const int vi     = base + j * kSelectThreads + lane;
+            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = 4 * vi + k;
+                batch += __popc(__ballot_sync(kFullWarpMask, i < nb && ordered_score_bits(e[k]) >= threshold));
+            }
+        }
+        if (batch == 0) continue;
+        int slot = 0;
+        if (lane == 0) slot = atomicAdd(&sh.cand_count, batch);
+        slot = __shfl_sync(kFullWarpMask, slot, 0);
+#pragma unroll
+        for (int j = 0; j < kSelectBatch; ++j) {
+            const int vi     = base + j * kSelectThreads + lane;
+            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int i            = 4 * vi + k;
                 const std::uint32_t kv = ordered_score_bits(e[k]);
                 const bool take        = i < nb && kv >= threshold;
                 const unsigned bits    = __ballot_sync(kFullWarpMask, take);
-                const int slot         = warp_found + __popc(bits & lower_lanes);
-                if (take && slot < kWarpCandidates) {
-                    sh.cand_key[warp * kWarpCandidates + slot] = kv;
-                    sh.cand_id[warp * kWarpCandidates + slot]  = i;
+                const int own          = slot + __popc(bits & lower_lanes);
+                if (take && own < kCandidates) {
+                    sh.cand_key[own] = kv;
+                    sh.cand_id[own]  = i;
                 }
-                warp_found += __popc(bits);
+                slot += __popc(bits);
             }
         }
     }
-    if (lane == 0) sh.warp_count[warp] = warp_found;
     __syncthreads();
-    int candidates = 0;
-    bool overflow  = false;
-    for (int w = 0; w < kSelectWarps; ++w) {
-        candidates += sh.warp_count[w];
-        overflow |= sh.warp_count[w] > kWarpCandidates;
-    }
+    const int candidates = sh.cand_count;
 
-    if (candidates >= qsa::kTopBlocks && !overflow && nb <= kBitmapWords * 32) {
-        // Each warp histograms its own segment's valid candidates.
-        const int own = sh.warp_count[warp];
+    if (candidates >= qsa::kTopBlocks && candidates <= kCandidates) {
         const RadixResult r = radix_select(
             qsa::kTopBlocks,
             [&](auto&& fn) {
-                for (int base = 0; base < own; base += 32) {
-                    const int i = base + lane;
-                    fn(i < own ? sh.cand_key[warp * kWarpCandidates + i] : 0u, i < own);
+                for (int base = 0; base < candidates; base += kSelectThreads) {
+                    const int i = base + thread;
+                    fn(i < candidates ? sh.cand_key[i] : 0u, i < candidates);
                 }
             },
             sh);
-        for (int i = thread; i < kBitmapWords; i += kSelectThreads) sh.bitmap[i] = 0u;
-        __syncthreads();
-        for (int j = lane; j < own; j += 32) {
-            const int c             = warp * kWarpCandidates + j;
-            const std::uint32_t key = sh.cand_key[c] & r.mask;
-            bool take               = key > r.prefix;
-            if (key == r.prefix) {
-                if (r.want == r.bucket) {
-                    take = true;
-                } else {  // exact score ties: the lowest block ids win
-                    const int id = sh.cand_id[c];
-                    int rank     = 0;
-                    for (int o = 0; o < kCandidates; ++o) {
-                        rank += (sh.cand_key[o] & r.mask) == r.prefix && sh.cand_id[o] < id;
+        bool take[kCandPerThread];
+#pragma unroll
+        for (int k = 0; k < kCandPerThread; ++k) {
+            const int c = thread + k * kSelectThreads;
+            take[k]     = false;
+            if (c < candidates) {
+                const std::uint32_t key = sh.cand_key[c] & r.mask;
+                take[k]                 = key > r.prefix;
+                if (key == r.prefix) {
+                    if (r.want == r.bucket) {
+                        take[k] = true;
+                    } else {  // exact score ties: the lowest block ids win
+                        const int id = sh.cand_id[c];
+                        int rank     = 0;
+                        for (int o = 0; o < candidates; ++o) {
+                            rank += (sh.cand_key[o] & r.mask) == r.prefix && sh.cand_id[o] < id;
+                        }
+                        take[k] = rank < r.want;
                     }
-                    take = rank < r.want;
                 }
             }
-            if (take) atomicOr(&sh.bitmap[sh.cand_id[c] >> 5], 1u << (sh.cand_id[c] & 31));
         }
-        __syncthreads();
-        // Ascending emission: thread t owns bitmap words [4t, 4t + 4); an exclusive scan of the
-        // per-thread bit counts gives each thread its first output slot.
+        __syncthreads();  // every tie rank read the ids before they are cleared
+#pragma unroll
+        for (int k = 0; k < kCandPerThread; ++k) {
+            const int c = thread + k * kSelectThreads;
+            if (c < candidates && !take[k]) sh.cand_id[c] = -1;
+        }
+        // Ascending emission, one window of 65536 block ids at a time: thread t owns bitmap words
+        // [4t, 4t + 4); an exclusive scan of the per-thread bit counts gives its first output slot.
         constexpr int kWordsPerThread = kBitmapWords / kSelectThreads;
-        unsigned words[kWordsPerThread];
-        int bits = 0;
-#pragma unroll
-        for (int k = 0; k < kWordsPerThread; ++k) {
-            words[k] = sh.bitmap[thread * kWordsPerThread + k];
-            bits += __popc(words[k]);
-        }
-        int inclusive = bits;
-#pragma unroll
-        for (int offset = 1; offset < 32; offset <<= 1) {
-            const int v = __shfl_up_sync(kFullWarpMask, inclusive, offset);
-            if (lane >= offset) inclusive += v;
-        }
-        if (lane == 31) sh.warp_count[warp] = inclusive;
-        __syncthreads();
-        int slot = inclusive - bits;
-        for (int w = 0; w < warp; ++w) slot += sh.warp_count[w];
-#pragma unroll
-        for (int k = 0; k < kWordsPerThread; ++k) {
-            unsigned word = words[k];
-            while (word != 0u) {
-                const int b = __ffs(word) - 1;
-                out[slot++] = (thread * kWordsPerThread + k) * 32 + b;
-                word &= word - 1u;
+        constexpr int kWindow         = kBitmapWords * 32;
+        int emitted = 0;
+        for (int window = 0; window < nb; window += kWindow) {
+            for (int i = thread; i < kBitmapWords; i += kSelectThreads) sh.bitmap[i] = 0u;
+            __syncthreads();
+            for (int c = thread; c < candidates; c += kSelectThreads) {
+                const int id = sh.cand_id[c] - window;
+                if (sh.cand_id[c] >= window && id < kWindow) atomicOr(&sh.bitmap[id >> 5], 1u << (id & 31));
             }
+            __syncthreads();
+            unsigned words[kWordsPerThread];
+            int bits = 0;
+#pragma unroll
+            for (int k = 0; k < kWordsPerThread; ++k) {
+                words[k] = sh.bitmap[thread * kWordsPerThread + k];
+                bits += __popc(words[k]);
+            }
+            int inclusive = bits;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int v = __shfl_up_sync(kFullWarpMask, inclusive, offset);
+                if (lane >= offset) inclusive += v;
+            }
+            if (lane == 31) sh.warp_count[warp] = inclusive;
+            __syncthreads();
+            int slot = emitted + inclusive - bits;
+            for (int w = 0; w < warp; ++w) slot += sh.warp_count[w];
+#pragma unroll
+            for (int k = 0; k < kWordsPerThread; ++k) {
+                unsigned word = words[k];
+                while (word != 0u) {
+                    const int b = __ffs(word) - 1;
+                    out[slot++] = window + (thread * kWordsPerThread + k) * 32 + b;
+                    word &= word - 1u;
+                }
+            }
+            for (int w = 0; w < kSelectWarps; ++w) emitted += sh.warp_count[w];
+            __syncthreads();  // warp_count and the bitmap are reused by the next window
         }
         return;
     }

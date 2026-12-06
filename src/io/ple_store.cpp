@@ -3,12 +3,17 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include <fcntl.h>
@@ -115,6 +120,14 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
         }
     }
 
+    // qwengine-fast: by default copy the whole table into anonymous RAM at load. The mmap path
+    // (QWENGINE_PLE_MMAP=1) faults 4 KB pages from disk under MADV_RANDOM whenever the page cache
+    // cannot hold the 20.5 GB table next to the expert files, stalling every prefill chunk and
+    // decode round on serial major faults.
+    const char* mmap_env = std::getenv("QWENGINE_PLE_MMAP");
+    const bool resident  = !(mmap_env && mmap_env[0] == '1');
+    std::vector<std::pair<const SafetensorsFile*, std::uint64_t>> sources;
+
     // mmap every unique safetensors shard that holds ngram_embedding.shard_0..127.
     std::unordered_map<const SafetensorsFile*, const std::uint8_t*> file_map;
     shard_base_.resize(kNgramShards, nullptr);
@@ -135,7 +148,11 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
                 throw std::runtime_error("PleStore: unequal shard row count in " + name);
             }
             shard_locs_[std::size_t(s)] = ShardLocation{ref.file->path(), ref->offset, ref->bytes};
-            auto it                     = file_map.find(ref.file);
+            if (resident) {
+                sources.emplace_back(ref.file, ref->offset);
+                continue;
+            }
+            auto it = file_map.find(ref.file);
             if (it == file_map.end()) {
                 const std::size_t len = static_cast<std::size_t>(ref.file->file_size());
                 void* addr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, ref.file->fd(), 0);
@@ -158,11 +175,87 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
     }
 
     params_.total_rows = params_.shard_rows * kNgramShards;
+    if (resident) load_resident(sources);
     for (int h = 0; h < kNgramHeads; ++h) {
         if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0 ||
             static_cast<std::uint64_t>(params_.head_offsets[h] + params_.head_sizes[h]) >
                 params_.total_rows) {
             throw std::runtime_error("PleStore: head range exceeds total PLE rows");
+        }
+    }
+}
+
+void PleStore::load_resident(
+    const std::vector<std::pair<const SafetensorsFile*, std::uint64_t>>& sources) {
+    const std::uint64_t shard_bytes = params_.shard_rows * kNgramRowBytes;
+    const std::size_t total         = static_cast<std::size_t>(shard_bytes * sources.size());
+    void* buf = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) throw std::runtime_error("PleStore: cannot allocate resident PLE table");
+    ::madvise(buf, total, MADV_HUGEPAGE);
+    mappings_.push_back(MappedFile{{}, buf, total});
+    resident_  = true;
+    auto* base = static_cast<std::uint8_t*>(buf);
+
+    std::atomic<std::size_t> next{0};
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    auto worker = [&] {
+        for (std::size_t s = next++; s < sources.size(); s = next++) {
+            try {
+                const auto& [file, offset] = sources[s];
+                file->read_range(offset, shard_bytes, base + s * shard_bytes);
+                ::posix_fadvise(file->fd(), static_cast<off_t>(offset),
+                                static_cast<off_t>(shard_bytes), POSIX_FADV_DONTNEED);
+            } catch (...) {
+                std::lock_guard lock(failure_mutex);
+                if (!failure) failure = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) threads.emplace_back(worker);
+    for (auto& t : threads) t.join();
+    if (failure) std::rethrow_exception(failure);
+    for (std::size_t s = 0; s < sources.size(); ++s) shard_base_[s] = base + s * shard_bytes;
+    // Default on under WSL (the host trims the VM's working set); off elsewhere.
+    int period_ms = 0;
+    if (std::ifstream version("/proc/version"); version) {
+        std::string line;
+        std::getline(version, line);
+        if (line.find("microsoft") != std::string::npos || line.find("WSL") != std::string::npos) {
+            period_ms = 1000;
+        }
+    }
+    if (const char* e = std::getenv("QWENGINE_PLE_WARM_MS")) period_ms = std::atoi(e);
+    if (period_ms > 0) {
+        warm_ = std::thread([this, base, total, period_ms] { warm_loop(base, total, period_ms); });
+    }
+}
+
+void PleStore::warm_loop(const std::uint8_t* base, std::size_t bytes, int period_ms) {
+    constexpr std::size_t kPage = 4096;
+    bool first = true;
+    while (!warm_stop_.load(std::memory_order_relaxed)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::uint8_t sink = 0;
+        for (std::size_t off = 0; off < bytes; off += kPage) {
+            sink ^= *static_cast<const volatile std::uint8_t*>(base + off);
+            if ((off & ((std::size_t(1) << 30) - 1)) == 0 && warm_stop_.load(std::memory_order_relaxed)) return;
+        }
+        asm volatile("" : : "r"(sink));
+        const auto spent = std::chrono::steady_clock::now() - t0;
+        if (first) {
+            spdlog::info("PleStore: warm sweep of {:.2f} GiB took {:.0f} ms (period {} ms)",
+                         double(bytes) / (1 << 30),
+                         std::chrono::duration<double, std::milli>(spent).count(), period_ms);
+            first = false;
+        }
+        const auto wait = std::chrono::milliseconds(period_ms) - spent;
+        for (auto left = wait; left > std::chrono::milliseconds(0) &&
+                               !warm_stop_.load(std::memory_order_relaxed);
+             left -= std::chrono::milliseconds(50)) {
+            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                left, std::chrono::milliseconds(50)));
         }
     }
 }
@@ -194,6 +287,9 @@ void PleStore::read_shard(int s, void* dst) const {
 
 void PleStore::release_host_mappings() {
     stop_prewarm();
+    // qwengine-fast: the warm thread reads the resident table, so it must stop before the unmap.
+    warm_stop_.store(true);
+    if (warm_.joinable()) warm_.join();
     for (const auto& m : mappings_) {
         if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
     }
@@ -202,7 +298,9 @@ void PleStore::release_host_mappings() {
 }
 
 void PleStore::start_background_prewarm() {
-    if (mappings_.empty() || prewarm_thread_.joinable()) return;
+    // qwengine-fast: a resident table is already in RAM; warming the page cache would only
+    // duplicate it.
+    if (resident_ || mappings_.empty() || prewarm_thread_.joinable()) return;
     int force = -1;
     if (const char* env = std::getenv("QWENGINE_PLE_PREWARM")) {
         if (std::strcmp(env, "0") == 0) force = 0;

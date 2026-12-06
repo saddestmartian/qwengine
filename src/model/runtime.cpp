@@ -46,8 +46,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     const int aux_prio = std::min(least_prio, greatest_prio + 1);
     CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_prio));
 
-    const bool has_dflash = !options_.dflash_dir.empty();
+    // A DMTP checkpoint in dflash_dir drafts from the native MTP head: keep MTP loaded.
+    const bool has_dmtp   = !options_.dflash_dir.empty() && DmtpWeights::is_dmtp_dir(options_.dflash_dir);
+    const bool has_dflash = !options_.dflash_dir.empty() && !has_dmtp;
     if (has_dflash) options_.mtp = false;
+    if (has_dmtp) options_.mtp = true;
 
     try {
         SafetensorsModel sf(options_.model_dir);
@@ -61,9 +64,18 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             dflash_weights_ =
                 DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
         }
+        if (has_dmtp) {
+            if (options_.dense_bf16) throw StartupError("DMTP drafting does not support --dense-bf16");
+            if (!weights_.has_mtp()) throw StartupError("DMTP drafting needs the model's MTP layer");
+            dmtp_weights_ = DmtpWeights::load(options_.dflash_dir, stream_);
+        }
 
-        if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
-            const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
+        const bool block_draft = has_dflash || has_dmtp;
+        if ((options_.mtp && !has_dmtp) || (block_draft && options_.dflash_use_draft_head)) {
+            // qwengine-fast: QWENGINE_DRAFT_VOCAB_FILE overrides <model_dir>/draft-vocab.bin.
+            const char* vocab_env = std::getenv("QWENGINE_DRAFT_VOCAB_FILE");
+            const std::filesystem::path vocab_path =
+                vocab_env ? std::filesystem::path(vocab_env) : options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
             std::vector<int32_t> vocab;
@@ -79,7 +91,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
                 // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
                 int32_t draft_vocab_size = kDefaultDraftVocab;
-                if (has_dflash) {
+                if (block_draft) {
                     if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
                         const int v = std::atoi(env);
                         if (v == 32768 || v == 49152) draft_vocab_size = v;
@@ -95,7 +107,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 }
             }
             weights_.build_draft_head(vocab, stream_);
-            if (has_dflash) {
+            if (block_draft) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
                     if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
@@ -107,7 +119,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             }
             spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
                          double(vocab.size()) * dims::kHidden / double(1 << 20),
-                         has_dflash ? " + 512-token per-sequence supplement" : "");
+                         block_draft ? " + 512-token per-sequence supplement" : "");
         }
 
         const int32_t eos =
@@ -119,6 +131,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.kv_format   = options_.kv;
         sopt.has_mtp     = options_.mtp;
         sopt.has_dflash  = has_dflash;
+        sopt.has_dmtp    = has_dmtp;
+        // qwengine-fast: QWENGINE_DMTP_FP8=1 stores the drafter's full-context layer as FP8.
+        if (const char* e = std::getenv("QWENGINE_DMTP_FP8")) sopt.dmtp_fp8 = has_dmtp && std::atoi(e) != 0;
+        if (sopt.dmtp_fp8) spdlog::info("DMTP full-context cache: FP8 E4M3 + per-(token, head) scales");
         state_           = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
@@ -127,6 +143,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
+        wsopt.has_dmtp   = has_dmtp;
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -218,6 +235,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.bg_stream        = bg_stream_;
     ctx.aux_stream       = aux_stream_;
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
+    ctx.dmtp             = has_dmtp ? &dmtp_weights_ : nullptr;
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
@@ -390,6 +408,11 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             hooks->on_logits(p0 + r0, rows, w.logits);
         }
     }
+    if (dmtp_weights_.loaded()) {
+        // Tap 4 = final mixer output; before the MTP layer, whose gr_read overwrites w.mix.
+        forward_->final_mixer(weights_.mixer(), w.X, T, w.mix, stream_);
+        forward_->dmtp_capture_final_tap(w.mix, T, stream_);
+    }
     if (options_.mtp) {
         const int32_t cols = has_next ? T : T - 1;
         if (cols > 0) {
@@ -397,11 +420,21 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             mio.T             = cols;
             mio.tokens        = w.tokens + 1;
             mio.last_position = p0 + cols - 1;
-            forward_->mtp_layer_prefill(w.X, mio, stream_);
+            if (hooks && hooks->on_mtp_hidden) {
+                forward_->mtp_layer(w.X, mio, stream_);
+                forward_->final_mixer(weights_.mtp().mixer, w.X_mtp, cols, w.mix, stream_);
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+                hooks->on_mtp_hidden(p0, cols, w.mix);
+            } else {
+                forward_->mtp_layer_prefill(w.X, mio, stream_);
+            }
         }
     }
     if (dflash_weights_.loaded()) {
         forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
+    }
+    if (dmtp_weights_.loaded()) {
+        forward_->dmtp_context_materialize(T, nullptr, nullptr, p0, stream_);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
@@ -467,6 +500,9 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (dmtp_weights_.loaded()) {
+        o << ", dmtp " << double(dmtp_weights_.vram_bytes()) / kGiB << " GiB";
     }
     return o.str();
 }

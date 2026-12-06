@@ -35,3 +35,19 @@ target_link_libraries(test_dflash2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
+
+# Includes indexer.cu itself (internal kernels are timed one by one), so it must not also link
+# qwengine_kernels_qsa.
+add_executable(test_indexer test_indexer.cu)
+qwengine_internal_includes(test_indexer)
+target_link_libraries(test_indexer PRIVATE
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME indexer COMMAND test_indexer --no-timing)
+
+add_executable(test_draft_shape test_draft_shape.cu)
+qwengine_internal_includes(test_draft_shape)
+target_link_libraries(test_draft_shape PRIVATE
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME draft_shape COMMAND test_draft_shape)

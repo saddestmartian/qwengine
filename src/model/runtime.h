@@ -53,6 +53,11 @@ struct PrefillHooks {
     std::function<void(int32_t pos0, int32_t rows, const float* logits)> on_logits;
     // Called after every completed chunk with the new position (e.g. to take session snapshots).
     std::function<void(int32_t position)> after_chunk;
+    // qwengine-fast (DMTP training dump): when set, the MTP layer runs in full over the chunk (not
+    // just its KV prep) and its final-mixer output h_MTP is passed as device BF16 [cols][2048].
+    // Row t reads target row pos0 + t and token pos0 + t + 1, so it predicts the token at
+    // pos0 + t + 2. Valid until the callback returns.
+    std::function<void(int32_t pos0, int32_t cols, const __nv_bfloat16* h_mtp)> on_mtp_hidden;
 };
 
 class ModelRuntime {
@@ -68,6 +73,8 @@ public:
     [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const DmtpWeights& dmtp_weights() const noexcept { return dmtp_weights_; }
+    [[nodiscard]] bool has_dmtp() const noexcept { return dmtp_weights_.loaded(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -128,6 +135,7 @@ private:
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
+    DmtpWeights dmtp_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};

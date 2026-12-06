@@ -3,6 +3,7 @@
 set(QWENGINE_MODEL_SOURCES
   config.cpp
   dflash_weights.cpp
+  dmtp_weights.cpp
   forward.cpp
   runtime.cpp
   state.cpp
