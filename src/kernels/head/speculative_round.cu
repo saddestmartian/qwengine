@@ -50,59 +50,6 @@ speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
     }
 }
 
-// Fast exact descending 32-lane bitonic warp sort and top-20 merge (zero CUB overhead).
-__device__ __forceinline__ unsigned long long spec_warp_sort32_desc(unsigned long long v,
-                                                                    int lane) {
-#pragma unroll
-    for (int size = 2; size <= 32; size <<= 1) {
-        const bool asc = ((lane & size) != 0);
-#pragma unroll
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, stride);
-            const bool lo_lane         = ((lane & stride) == 0);
-            const bool take_max        = (lo_lane != asc);
-            v                          = take_max ? (v > o ? v : o) : (v < o ? v : o);
-        }
-    }
-    return v;
-}
-
-__device__ __forceinline__ unsigned long long
-spec_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key, int cap,
-                             int lane) {
-    const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
-    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
-    if (mask == 0u) return top20;
-    if (mask & 0x00000FFFu) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
-        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : s, lane);
-    }
-    if (mask & 0x00FFF000u) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 8) : 0);
-        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : s, lane);
-    }
-    if (mask & 0xFF000000u) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20 && lane < 28) ? (lane + 4) : 0);
-        top20 = spec_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? s : 0ull), lane);
-    }
-    return top20;
-}
-
-__device__ __forceinline__ unsigned long long spec_warp_merge_top20(unsigned long long top20,
-                                                                    unsigned long long cand20,
-                                                                    int lane) {
-    const unsigned long long lo12 =
-        __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
-    top20 = spec_warp_sort32_desc((lane < 20) ? top20 : lo12, lane);
-    const unsigned long long hi8 =
-        __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
-    top20 = spec_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
-    return top20;
-}
-
 // Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
 // penalty-adjusted column logits. Uses <= 64 tiles per column (~8x fewer blocks & zero CUB sort).
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
@@ -157,7 +104,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
                 penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
             key = sampling_sort_key(adjusted, v);
         }
-        top20 = spec_warp_merge_top20_from32(top20, key, cap, lane);
+        top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
     }
 
     __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
@@ -169,7 +116,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
 #pragma unroll
         for (int w = 1; w < kSamplerBlock / 32; ++w) {
             const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-            merged                        = spec_warp_merge_top20(merged, cand, lane);
+            merged                        = sampling_warp_merge_top20(merged, cand, lane);
         }
         if (lane < cap) {
             workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
@@ -235,7 +182,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 (lane < cap)
                     ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
                     : 0ull;
-            top20 = spec_warp_merge_top20(top20, cand, lane);
+            top20 = sampling_warp_merge_top20(top20, cand, lane);
         }
         __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
         if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
@@ -246,7 +193,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
                 const unsigned long long cand =
                     (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-                merged = spec_warp_merge_top20(merged, cand, lane);
+                merged = sampling_warp_merge_top20(merged, cand, lane);
             }
             if (lane < cap) {
                 cand_val[lane] = sampling_key_float(merged);

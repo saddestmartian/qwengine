@@ -27,6 +27,23 @@ namespace qwengine::kernels {
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
                  cudaStream_t stream);
 
+// Device-resident contiguous FP8-E4M3 PLE table ([total_rows][128]) + hash parameters.
+struct PleDeviceTable {
+    const std::uint8_t* data       = nullptr;
+    std::int64_t multipliers[3]    = {};
+    std::int64_t head_sizes[16]    = {};
+    std::int64_t head_offsets[16]  = {};
+    std::int32_t eos               = 248046;
+    float weight_scale             = 1.0f;
+};
+
+// Fused device-side n-gram hash + gather from VRAM-resident FP8 PLE table + BF16 dequant into
+// E [T][2048]. When `history_dev` is non-null (CUDA-graph decode/verify), reads {prev1, prev2}
+// from device memory; otherwise uses {prev1_host, prev2_host} directly (eager prefill).
+void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
+                        const std::int32_t* history_dev, std::int32_t prev1_host,
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
+
 struct PleMixWeights {
     const float* norm_key    = nullptr; // [8192] (1+w)
     const float* norm_query  = nullptr; // [8192] (1+w)

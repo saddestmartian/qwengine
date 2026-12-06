@@ -62,6 +62,10 @@ class StepRunner {
   // Drops captured graphs (e.g. after the KV/state buffers were reallocated).
   void reset_graphs();
 
+  // Pre-captures hot decode/verify CUDA graphs for both sampled and raw-greedy modes so the first
+  // requests never pay graph capture latency inside measured decode time.
+  void warmup_graphs();
+
  private:
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
@@ -80,6 +84,7 @@ class StepRunner {
   bool dmtp_;  // dflash_ with a DMTP checkpoint: MTP head T1 + HC block drafts
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
+  int32_t bg_fold_ctas_ = 128;
   // Diagnostic only (qwengine-profile round decomposition; outputs are wrong when set):
   // QWENGINE_ABLATE bitmask read at construction.
   static constexpr int kAblateSkipDraft       = 1;
@@ -104,7 +109,9 @@ class StepRunner {
   StepOutDev* out_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
-  std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1> graphs_{};
+  // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never
+  // forces graph invalidation or re-capture.
+  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
 };
 
 }  // namespace qwengine::model

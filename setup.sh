@@ -5,7 +5,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 export PATH="$ROOT/.tools/bin:$PATH"
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install qwengine (build tools and a private CUDA 13.4 toolkit, then build the\nC++ server) and download the pinned satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated checkpoint.\nChoose 2 to download or resume the model download.\nChoose 3 to start the server in the foreground with the manifest profile.\nChoose 4, or run bash setup.sh --update, to update this checkout, rebuild the server (only\nwhat changed) and rerun the install steps; the model is downloaded again only when its\npinned revision changed (mismatching files are moved to <model folder>.previous-<time>/,\nnot deleted).\nChoose 5 to install the qwengine command (start, stop, status, logs, update) as\n~/.local/bin/qwengine.\n\nQWENGINE_MODEL_DIR reuses an existing download of the model. Serving requires Linux x86_64,\nan RTX 5090 (32 GB) and an NVIDIA driver for CUDA 13 (580 or newer). Allow about 46.9 GB\nfor the model plus about 3 GB for software.\n'
+  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install qwengine (build tools and a private CUDA 13.4 toolkit, then build the\nC++ server) and download the pinned satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated checkpoint.\nChoose 2 to download, resume, or upgrade the model to the latest pinned revision.\nChoose 3 to start the server in the foreground with the manifest profile.\nChoose 4, or run bash setup.sh --update, to update this checkout, rebuild the server (only\nwhat changed) and rerun the install steps; if a newer abliterated model version is available,\nit asks whether you want to upgrade (only changed shards are downloaded; replaced shards are\nmoved to <model folder>.previous-<time>/, not deleted).\nChoose 5 to install the qwengine command (start, stop, status, logs, update) as\n~/.local/bin/qwengine.\n\nQWENGINE_MODEL_DIR reuses an existing download of the model. Serving requires Linux x86_64,\nan NVIDIA Blackwell GPU (sm_120a, >= 32 GB VRAM, e.g. RTX 5090 or RTX PRO 6000) and an NVIDIA\ndriver for CUDA 13 (580 or newer). Allow about 46.9 GB for the model plus about 3 GB for software.\n'
   exit 0
 fi
 
@@ -44,8 +44,9 @@ interrupt_setup() {
 trap interrupt_setup INT
 
 run_step() {
-  # Keep Bash's interrupt trap responsive and stop all download/build workers.
-  setsid "$@" &
+  # Keep Bash's interrupt trap responsive and stop all download/build workers,
+  # while keeping the terminal stdin open so scripts/install.sh prompts work.
+  setsid "$@" <&0 &
   active_step=$!
   local status=0
   wait "$active_step" || status=$?
@@ -235,9 +236,9 @@ fi
 
 while true; do
   printf '\nQwen4-35B-A3B NVFP4 - qwengine\n'
-  printf 'RTX 5090, 262,144-token context, NVFP4 MoE + FP8 dense + k8v8 KV + MTP speculation\n\n'
+  printf 'Blackwell sm_120a (>= 32 GB), 262,144-token context, NVFP4 MoE + FP8 dense + k8v8 KV + MTP/DFlash2\n\n'
   printf '  1) Install everything (software + C++ engine build + model)\n'
-  printf '  2) Download / resume model\n'
+  printf '  2) Download / resume / upgrade model\n'
   printf '  3) Start the server (Ctrl-C to stop)\n'
   printf '  4) Update to the latest version\n'
   printf '  5) Install the qwengine command (~/.local/bin/qwengine)\n'

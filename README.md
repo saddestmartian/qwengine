@@ -1,8 +1,8 @@
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA Blackwell GPU** (`sm_120a`, >= 32 GB VRAM such as RTX 5090 or RTX PRO 6000) and system RAM.
 
-Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
+Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and automatically places the 19.07 GiB FP8-E4M3 per-layer n-gram embedding (PLE) table in **VRAM on 48–96+ GB GPUs** (or serves it via parallel multi-threaded `mmap` + non-blocking sequential background page-cache pre-warming on 32 GB GPUs).
 
 ## Highlights
 
@@ -10,9 +10,9 @@ Loads Hugging Face safetensors checkpoints directly with zero offline pack conve
 - **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
 - **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` and double-buffered `T=1..8` expert deduplication.
 - **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
-- **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
+- **Auto VRAM-resident or parallel `mmap` FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) automatically loaded directly into VRAM when `>= 21.1 GiB` free VRAM remains (e.g. RTX PRO 6000 96 GB — zero host gather, zero page-cache stalls; override via `QWENGINE_PLE_VRAM=0|1`), or gathered on 32 GB GPUs with a persistent multi-threaded worker pool + 8-row prefetch + non-blocking sequential background page-cache pre-warming (`QWENGINE_PLE_PREWARM=0|1`).
 - **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
-- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
+- **Dual-bank CUDA-graphed decode & verify (`T = 1..8`)**: Pre-warmed at startup for both sampled and raw-greedy modes (zero graph invalidation when toggling `temperature=0`), dynamic SM sizing across Blackwell SKUs (RTX 5090 / RTX PRO 6000), cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), 100% bit-exact greedy parity, and zero-CUB warp-bitonic top-20 exact speculative sampling.
 - **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
 
 ## Measured Performance (RTX 5090)
@@ -50,13 +50,13 @@ In the menu:
    qwengine status   # /health, /v1/models, GPU memory
    qwengine logs -f  # follow server logs
    qwengine stop     # stop and release VRAM
-   qwengine update   # pull updates, rebuild, and check model revision
+   qwengine update   # pull updates, rebuild, and interactively offer model upgrades
    ```
 
 ## Requirements
 
-- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 32 GB VRAM, driver >= 580)
-- >= 32 GB system RAM (64 GB recommended so the 20.5 GB PLE table stays hot in the Linux page cache)
+- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090 32 GB or RTX PRO 6000 96 GB, >= 32 GB VRAM, driver >= 580)
+- >= 32 GB system RAM (64 GB recommended on 32 GB GPUs so the 19.1 GiB PLE table stays hot in the Linux page cache; 48–96+ GB GPUs automatically place PLE in VRAM)
 - Linux x86_64, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.4)
 
 ## Manual Build (Developers)
@@ -77,7 +77,7 @@ ctest --preset dev --output-on-failure
 ## Download Checkpoint
 
 ```bash
-# Abliterated NVFP4 checkpoint (built on Integral Inference's original NVFP4 quant, KL divergence < 0.03 vs base)
+# Abliterated NVFP4 v2 checkpoint (built on Integral Inference's original NVFP4 quant; 0.0082 held-out KL divergence vs base — 3.55x lower than v1)
 hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
 ```
 

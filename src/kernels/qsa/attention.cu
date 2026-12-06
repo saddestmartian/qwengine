@@ -19,6 +19,8 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -767,10 +769,35 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
 
 }  // namespace
 
+namespace {
+
+int32_t current_device_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 170;
+    static std::array<std::atomic<int32_t>, 16> cached{};
+    if (dev >= 0 && dev < 16) {
+        const int32_t v = cached[std::size_t(dev)].load(std::memory_order_relaxed);
+        if (v > 0) return v;
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            cached[std::size_t(dev)].store(sms, std::memory_order_relaxed);
+            return sms;
+        }
+        return 170;
+    }
+    int sms = 0;
+    return (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0)
+               ? sms
+               : 170;
+}
+
+}  // namespace
+
 int32_t qsa_attention_splits(int32_t tokens) {
     if (tokens > kSplitTokenLimit) return 1;
-    // ~2 CTAs per SM on 170 SMs for the two KV heads: tokens * splits ~ 170 (capped at 33).
-    const int32_t want = (170 + tokens - 1) / tokens;
+    // ~2 CTAs per SM for the two KV heads: tokens * splits ~ sm_count (capped at 33).
+    const int32_t sms  = current_device_sm_count();
+    const int32_t want = (sms + tokens - 1) / tokens;
     return std::clamp(want, 1, kMaxSplits);
 }
 

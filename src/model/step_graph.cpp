@@ -71,6 +71,14 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             CUDA_CHECK(cudaEventCreate(&gpu_t1_));
         }
     }
+    {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            sms > 42) {
+            bg_fold_ctas_ = std::max(128, sms - 42);
+        }
+    }
     const DevLayout l = dev_layout();
     dev_              = DeviceBuffer(l.total);
     dev_.fill(0);
@@ -93,13 +101,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
-    const bool next_raw_greedy =
-        !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
-        config.frequency_penalty == 0.0f;
-    if (next_raw_greedy != raw_greedy_) {
-        raw_greedy_ = next_raw_greedy;
-        reset_graphs();
-    }
+    raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
+                  config.frequency_penalty == 0.0f;
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
     cudaStream_t s      = rt_.stream();
@@ -110,7 +113,44 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
 }
 
 void StepRunner::reset_graphs() {
-    for (auto& g : graphs_) g.reset();
+    for (auto& bank : graphs_) {
+        for (auto& g : bank) g.reset();
+    }
+}
+
+void StepRunner::warmup_graphs() {
+    if (!use_graphs_) return;
+    cudaStream_t s = rt_.stream();
+    const bool saved_raw_greedy = raw_greedy_;
+    const bool draft_en         = mtp_ || dflash_;
+    std::vector<int32_t> widths;
+    if (dflash_) {
+        widths = {1, 8};
+    } else if (mtp_) {
+        widths = {1, 2, 3, 4};
+    } else {
+        widths = {1};
+    }
+    try {
+        for (const bool greedy_mode : {false, true}) {
+            raw_greedy_ = greedy_mode;
+            auto& bank  = graphs_[greedy_mode ? 1u : 0u];
+            for (const int32_t T : widths) {
+                if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
+                DecodeGraphDefinition def;
+                def.capture(s, [&] { enqueue_step(T, s, draft_en); });
+                auto g = std::make_unique<DecodeGraphExecutable>();
+                g->instantiate(def);
+                g->upload(s);
+                bank[std::size_t(T)] = std::move(g);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    } catch (...) {
+        raw_greedy_ = saved_raw_greedy;
+        throw;
+    }
+    raw_greedy_ = saved_raw_greedy;
 }
 
 void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done) {
@@ -227,10 +267,11 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     ModelState& st = rt_.state();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     StepIo io;
-    io.T         = T;
-    io.tokens    = in_dev_->tokens;
-    io.positions = in_dev_->positions;
-    io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    io.T               = T;
+    io.tokens          = in_dev_->tokens;
+    io.positions       = in_dev_->positions;
+    io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    io.ple_history_dev = in_dev_->ple_history;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -264,14 +305,12 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
                                   dists_->next, &in_dev_->draft_kind);
             step_set_gdn_commit(out_dev_, st.gdn_control(), s);
         }
-        // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
-        // draft pass while leaving 42 SMs immediately available on RTX 5090.
-        constexpr int32_t kBackgroundFoldCtas = 128;
-        const bool overlap_fold               = (draft || dflash_) && !(ablate_ & kAblateSerialFold);
-        const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
+        // Leave ~42 SMs immediately available for the overlapped draft pass while scaling with GPU SM count.
+        const bool overlap_fold = (draft || dflash_) && !(ablate_ & kAblateSerialFold);
+        const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
         if (!(ablate_ & kAblateSkipFold)) {
             k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                        bg ? kBackgroundFoldCtas : 0);
+                        bg ? bg_fold_ctas_ : 0);
             k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
         }
     }
@@ -391,20 +430,22 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         in_host_->drafts[j]     = drafts[std::size_t(j)];
     }
     for (int32_t j = 0; j < T; ++j) in_host_->positions[j] = p0 + j;
-    in_host_->k          = k;
-    in_host_->length     = p0;
-    in_host_->seq        = seq;
-    in_host_->draft_kind = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
-                           std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    in_host_->k              = k;
+    in_host_->length         = p0;
+    in_host_->seq            = seq;
+    in_host_->draft_kind     = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
+                               std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    in_host_->ple_history[0] = rt_.ngram_history().prev1;
+    in_host_->ple_history[1] = rt_.ngram_history().prev2;
 
-    if (graph && !graphs_[std::size_t(T)]) {
-        auto& g = graphs_[std::size_t(T)];
+    auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
+    if (graph && !graph_slot) {
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });
         spdlog::info("decode graph T={} captured: {} nodes", T, def.topology_signature().first);
-        g = std::make_unique<DecodeGraphExecutable>();
-        g->instantiate(def);
-        g->upload(s);
+        graph_slot = std::make_unique<DecodeGraphExecutable>();
+        graph_slot->instantiate(def);
+        graph_slot->upload(s);
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     // qwengine-fast: QWENGINE_TREE_LOG=<file> appends one JSON line per sampled verify round of
@@ -422,8 +463,13 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                               cudaMemcpyDeviceToHost));
     }
     const auto t0 = std::chrono::steady_clock::now();
-    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
-    rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch
+    // (skipped completely when the PLE table is VRAM-resident).
+    if (rt_.ple_in_vram()) {
+        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else {
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    }
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
@@ -431,7 +477,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const auto t_gathered = std::chrono::steady_clock::now();
     if (gpu_t0_) CUDA_CHECK(cudaEventRecord(gpu_t0_, s));
     if (graph) {
-        graphs_[std::size_t(T)]->launch(s);
+        graph_slot->launch(s);
     } else {
         enqueue_step(T, s, draft);
     }

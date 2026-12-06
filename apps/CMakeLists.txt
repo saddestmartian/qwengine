@@ -25,9 +25,10 @@ if(TARGET qwengine_engine)
     target_link_libraries(qwengine-bench PRIVATE qwengine_bench_support qwengine_engine CUDA::cudart)
   endif()
 
-  add_executable(qwengine-ablate ablate/qwengine_ablate.cpp)
+  add_executable(qwengine-ablate ablate/qwengine_ablate.cpp ablate/ablate_kernels.cu)
   qwengine_internal_includes(qwengine-ablate)
-  target_link_libraries(qwengine-ablate PRIVATE qwengine_model qwengine_text qwengine::json spdlog::spdlog CUDA::cudart)
+  qwengine_cuda_target(qwengine-ablate)
+  target_link_libraries(qwengine-ablate PRIVATE qwengine_model qwengine_text qwengine::json spdlog::spdlog CUDA::cudart CUDA::cublas)
 
   add_executable(qwengine-profile profile/qwengine_profile.cpp)
   qwengine_internal_includes(qwengine-profile)

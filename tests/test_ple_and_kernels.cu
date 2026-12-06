@@ -4,6 +4,7 @@
 #include "core/model_dims.h"
 #include "io/ple_store.h"
 #include "kernels/gr/gr.h"
+#include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
 
@@ -11,9 +12,12 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -105,6 +109,205 @@ void test_ple_dequant() {
     require(max_err < 1e-6, "ple_dequant mismatch");
 }
 
+void test_ple_gather_dequant_device() {
+    io::PleParams p{};
+    p.multipliers[0] = 1000003LL;
+    p.multipliers[1] = 2000003LL;
+    p.multipliers[2] = 3000017LL;
+    p.eos            = 248046;
+    p.weight_scale   = 0.005126953125f;
+    int64_t off      = 0;
+    for (int h = 0; h < io::kNgramHeads; ++h) {
+        p.head_sizes[h]   = 101 + h * 7;
+        p.head_offsets[h] = off;
+        off += p.head_sizes[h];
+    }
+    p.total_rows = uint64_t(off);
+
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> exp_dist(1, 13);
+    std::uniform_int_distribution<int> man_dist(0, 7);
+    std::uniform_int_distribution<int> sgn_dist(0, 1);
+
+    std::vector<uint8_t> h_table(std::size_t(p.total_rows) * io::kNgramRowBytes);
+    for (auto& b : h_table) b = uint8_t((sgn_dist(rng) << 7) | (exp_dist(rng) << 3) | man_dist(rng));
+
+    const std::vector<int32_t> h_toks = {17, 42, p.eos, 99, 1234, 5678, 7};
+    const int T                       = int(h_toks.size());
+    const io::NgramHistory hist{55, 88};
+
+    // Host reference: ngram_row_ids + gather + ple_dequant
+    std::vector<uint64_t> ids(std::size_t(T) * io::kNgramHeads);
+    io::ngram_row_ids(p, h_toks.data(), T, hist, ids.data());
+    std::vector<uint8_t> h_gathered(std::size_t(T) * dims::kHidden);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        std::memcpy(h_gathered.data() + i * io::kNgramRowBytes,
+                    h_table.data() + ids[i] * io::kNgramRowBytes, io::kNgramRowBytes);
+    }
+
+    DeviceBuffer d_table(h_table.size());
+    DeviceBuffer d_gathered(h_gathered.size());
+    DeviceBuffer d_toks(h_toks.size() * sizeof(int32_t));
+    DeviceBuffer d_hist(2 * sizeof(int32_t));
+    DeviceBuffer d_E_ref(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_E_host(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_E_dev(std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16));
+    const int32_t h_hist[2] = {hist.prev1, hist.prev2};
+    CUDA_CHECK(cudaMemcpy(d_table.p, h_table.data(), h_table.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gathered.p, h_gathered.data(), h_gathered.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_toks.p, h_toks.data(), d_toks.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_hist.p, h_hist, sizeof(h_hist), cudaMemcpyHostToDevice));
+
+    PleDeviceTable dt{};
+    dt.data         = static_cast<const uint8_t*>(d_table.p);
+    dt.eos          = p.eos;
+    dt.weight_scale = p.weight_scale;
+    std::copy_n(p.multipliers, 3, dt.multipliers);
+    std::copy_n(p.head_sizes, io::kNgramHeads, dt.head_sizes);
+    std::copy_n(p.head_offsets, io::kNgramHeads, dt.head_offsets);
+
+    ple_dequant(static_cast<const uint8_t*>(d_gathered.p), T, p.weight_scale,
+                static_cast<__nv_bfloat16*>(d_E_ref.p), nullptr);
+    ple_gather_dequant(dt, static_cast<const int32_t*>(d_toks.p), T, nullptr, hist.prev1,
+                       hist.prev2, static_cast<__nv_bfloat16*>(d_E_host.p), nullptr);
+    ple_gather_dequant(dt, static_cast<const int32_t*>(d_toks.p), T,
+                       static_cast<const int32_t*>(d_hist.p), 0, 0,
+                       static_cast<__nv_bfloat16*>(d_E_dev.p), nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint16_t> ref_bits(std::size_t(T) * dims::kHidden);
+    std::vector<uint16_t> host_bits(ref_bits.size());
+    std::vector<uint16_t> dev_bits(ref_bits.size());
+    CUDA_CHECK(cudaMemcpy(ref_bits.data(), d_E_ref.p, d_E_ref.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host_bits.data(), d_E_host.p, d_E_host.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dev_bits.data(), d_E_dev.p, d_E_dev.bytes, cudaMemcpyDeviceToHost));
+    require(ref_bits == host_bits, "ple_gather_dequant (host history) not bit-exact");
+    require(ref_bits == dev_bits, "ple_gather_dequant (device history) not bit-exact");
+    std::cout << "  ple_gather_dequant (device VRAM) bit-exact ok\n";
+}
+
+void test_warp_bitonic_sampling() {
+    constexpr int32_t kDomain = 32768;
+    constexpr int32_t kRows   = 2;
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> ndist(0.0f, 3.0f);
+
+    std::vector<float> h_logits(std::size_t(kRows) * kDomain);
+    for (auto& v : h_logits) v = ndist(rng);
+    // Inject controlled spikes so top-20 ordering and penalty adjustment are non-trivial.
+    h_logits[1234]          = 14.5f;
+    h_logits[20001]         = 13.8f;
+    h_logits[kDomain + 777] = 15.2f;
+
+    std::vector<int32_t> h_idmap(kDomain);
+    for (int32_t i = 0; i < kDomain; ++i) h_idmap[std::size_t(i)] = i * 3 + 5;
+    std::vector<int32_t> h_counts(dims::kVocab, 0);
+    h_counts[std::size_t(h_idmap[1234])] = 2;
+    const int32_t h_overlay[1]           = {h_idmap[20001]};
+    const int32_t h_pos[kRows]           = {10, 11};
+    const uint32_t h_draw                = 7u;
+
+    DeviceBuffer d_logits(h_logits.size() * sizeof(float));
+    DeviceBuffer d_idmap(h_idmap.size() * sizeof(int32_t));
+    DeviceBuffer d_counts(h_counts.size() * sizeof(int32_t));
+    DeviceBuffer d_overlay(sizeof(h_overlay));
+    DeviceBuffer d_pos(sizeof(h_pos));
+    DeviceBuffer d_draw(sizeof(h_draw));
+    DeviceBuffer d_out(sizeof(int32_t) * kRows);
+    DeviceBuffer d_dist(sizeof(DraftDistribution) * kRows);
+    DeviceBuffer d_cfg(sizeof(SamplingConfig));
+    const std::size_t ws_bytes = sampling_workspace_bytes(kDomain, kRows);
+    DeviceBuffer d_ws(ws_bytes);
+
+    CUDA_CHECK(cudaMemcpy(d_logits.p, h_logits.data(), d_logits.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_idmap.p, h_idmap.data(), d_idmap.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_counts.p, h_counts.data(), d_counts.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_overlay.p, h_overlay, sizeof(h_overlay), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos, sizeof(h_pos), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_draw.p, &h_draw, sizeof(h_draw), cudaMemcpyHostToDevice));
+
+    // 1. Greedy with presence+frequency penalty + overlay
+    SamplingConfig cfg{};
+    cfg.temperature       = 0.0f;
+    cfg.top_k             = 20;
+    cfg.top_p             = 0.95f;
+    cfg.presence_penalty  = 1.5f;
+    cfg.frequency_penalty = 0.5f;
+    cfg.seed              = 99999ULL;
+    cfg.token_counts      = static_cast<int32_t*>(d_counts.p);
+    CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+    sample_drafts(static_cast<const float*>(d_logits.p), kRows, kDomain, kDomain,
+                  static_cast<const int32_t*>(d_idmap.p),
+                  static_cast<const SamplingConfig*>(d_cfg.p),
+                  static_cast<const int32_t*>(d_pos.p), 2, static_cast<const uint32_t*>(d_draw.p),
+                  static_cast<const int32_t*>(d_overlay.p), 1, static_cast<int32_t*>(d_out.p),
+                  static_cast<DraftDistribution*>(d_dist.p), d_ws.p, d_ws.bytes, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    int32_t got_greedy[kRows] = {};
+    CUDA_CHECK(cudaMemcpy(got_greedy, d_out.p, sizeof(got_greedy), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < kRows; ++r) {
+        float best_v = -1e30f;
+        int best_i   = -1;
+        for (int i = 0; i < kDomain; ++i) {
+            int cnt = h_counts[std::size_t(h_idmap[std::size_t(i)])] +
+                      (h_idmap[std::size_t(i)] == h_overlay[0] ? 1 : 0);
+            float v = h_logits[std::size_t(r) * kDomain + std::size_t(i)];
+            if (cnt > 0) v -= cfg.presence_penalty;
+            v -= cfg.frequency_penalty * float(cnt);
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        require(got_greedy[r] == h_idmap[std::size_t(best_i)],
+                "sample_drafts greedy with penalties mismatch");
+    }
+
+    // 2. Stochastic top-k/top-p with penalties + DraftDistribution verification
+    cfg.temperature = 0.8f;
+    cfg.top_k       = 12;
+    cfg.top_p       = 0.9f;
+    CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+    sample_drafts(static_cast<const float*>(d_logits.p), kRows, kDomain, kDomain,
+                  static_cast<const int32_t*>(d_idmap.p),
+                  static_cast<const SamplingConfig*>(d_cfg.p),
+                  static_cast<const int32_t*>(d_pos.p), 2, static_cast<const uint32_t*>(d_draw.p),
+                  static_cast<const int32_t*>(d_overlay.p), 1, static_cast<int32_t*>(d_out.p),
+                  static_cast<DraftDistribution*>(d_dist.p), d_ws.p, d_ws.bytes, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    int32_t got_tok[kRows]          = {};
+    DraftDistribution got_dist[kRows] = {};
+    CUDA_CHECK(cudaMemcpy(got_tok, d_out.p, sizeof(got_tok), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_dist, d_dist.p, sizeof(got_dist), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < kRows; ++r) {
+        std::vector<std::pair<float, int>> items(kDomain);
+        for (int i = 0; i < kDomain; ++i) {
+            int cnt = h_counts[std::size_t(h_idmap[std::size_t(i)])] +
+                      (h_idmap[std::size_t(i)] == h_overlay[0] ? 1 : 0);
+            float v = h_logits[std::size_t(r) * kDomain + std::size_t(i)];
+            if (cnt > 0) v -= cfg.presence_penalty;
+            v -= cfg.frequency_penalty * float(cnt);
+            items[std::size_t(i)] = {v, i};
+        }
+        std::partial_sort(items.begin(), items.begin() + cfg.top_k, items.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        require(got_dist[r].n >= 1 && got_dist[r].n <= cfg.top_k, "bad DraftDistribution support");
+        float psum = 0.0f;
+        bool found = false;
+        for (int j = 0; j < got_dist[r].n; ++j) {
+            require(got_dist[r].ids[j] == h_idmap[std::size_t(items[std::size_t(j)].second)],
+                    "warp-bitonic top-k id order mismatch");
+            psum += got_dist[r].probs[j];
+            if (got_dist[r].ids[j] == got_tok[r]) found = true;
+        }
+        require(std::fabs(psum - 1.0f) < 1e-4f, "DraftDistribution probabilities do not sum to 1");
+        require(found, "sampled draft token outside DraftDistribution support");
+    }
+    std::cout << "  warp-bitonic sampling & sample_drafts ok\n";
+}
+
 void test_gr_norm_down_equivalence() {
     // Compare fused gr_norm_down against unfused gr_norm + linear_fp8(256, 8192, SiluQuarter).
     constexpr int T = 4;
@@ -189,6 +392,8 @@ int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_ple_dequant();
+    test_ple_gather_dequant_device();
+    test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
     std::cout << "PASS\n";
     return 0;

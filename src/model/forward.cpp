@@ -148,7 +148,12 @@ void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, 
 void Forward::ple(const StepIo& io, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     const PleWeights& w = ctx_.weights->ple();
-    k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    if (ctx_.ple_device_table.data != nullptr) {
+        k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
+                              io.ple_prev1, io.ple_prev2, ws.E, s);
+    } else {
+        k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    }
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
         dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
@@ -202,6 +207,10 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s) {
     }
     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
                     ws.normed, T, s);
+    if (proj_in_hook_ && io.pass == Pass::Prefill) {
+        check(cudaStreamSynchronize(s), "proj_in_hook gdn");
+        proj_in_hook_(l, 0, ws.normed, dims::kGdnValueDim, T);
+    }
     const bool ablate_attn = ctx_.ablation && ctx_.ablation->dir_attn && ctx_.ablation->w_attn &&
                              (io.pass != Pass::Prefill || ((ctx_.ablation->attn_mask >> l) & 1ull));
     if (ablate_attn) {
@@ -249,6 +258,10 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     }
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s);
+    if (proj_in_hook_ && io.pass == Pass::Prefill && layer_idx >= 0) {
+        check(cudaStreamSynchronize(s), "proj_in_hook qsa");
+        proj_in_hook_(layer_idx, 0, ws.attn, dims::kQsaAttnOut, T);
+    }
     const bool ablate_attn = layer_idx >= 0 && ctx_.ablation && ctx_.ablation->dir_attn &&
                              ctx_.ablation->w_attn &&
                              (io.pass != Pass::Prefill || ((ctx_.ablation->attn_mask >> layer_idx) & 1ull));
@@ -285,6 +298,10 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
     if (io.pass == Pass::Prefill) {
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+        if (proj_in_hook_ && !mtp) {
+            check(cudaStreamSynchronize(s), "proj_in_hook shared");
+            proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
+        }
         dense(ws.shared_h, T, w.shared_down,
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
         k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj, target_X,

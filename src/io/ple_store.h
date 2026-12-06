@@ -1,12 +1,15 @@
 #pragma once
 
-// RAM/mmap-backed Per-Layer N-gram Embedding (PLE) row store for Qwen4-35B-A3B.
+// RAM/mmap-backed (or VRAM-uploadable) Per-Layer N-gram Embedding (PLE) row store for Qwen4-35B-A3B.
 //
-// In RadixArk/Qwen4-35B-A3B-NVFP4, the 160,003,584 x 128 FP8-E4M3 n-gram table is split across
-// 128 contiguous shards (`shard_0` .. `shard_127`, each 1,250,028 rows x 128 B = 160 MB, total
-// 20.48 GB) with a single FP32 `weight_scale`. Each shard's backing safetensors file is mmap'd
-// read-only so the Linux page cache serves lookups directly from system RAM with zero offline
-// conversion and zero extra copies.
+// The 160,003,584 x 128 FP8-E4M3 n-gram table is split across 128 contiguous shards
+// (`shard_0` .. `shard_127`, each 1,250,028 rows x 128 B = 160 MB, total 20.48 GB / 19.07 GiB)
+// with a single FP32 `weight_scale`.
+//   - On GPUs with sufficient VRAM headroom (e.g. 48-96 GB Blackwell), ModelRuntime uploads all
+//     128 shards contiguously into VRAM via `read_shard()` and releases host mappings.
+//   - On 32 GB GPUs (e.g. RTX 5090), shards stay mmap'd read-only in host RAM, with multi-threaded
+//     prefill gathering (parallel NVMe/DRAM queue depth) and non-blocking sequential page-cache
+//     pre-warming when system RAM has ample headroom.
 //
 // Hashing (Qwen4MoeTextNGramEmbedding): for token x_t with history
 //   h1 = x_{t-1},  h2 = (x_{t-1} == eos) ? eos : x_{t-2}
@@ -19,8 +22,11 @@
 #include "core/safetensors.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -65,20 +71,48 @@ public:
 
     [[nodiscard]] const PleParams& params() const noexcept { return params_; }
     [[nodiscard]] float weight_scale() const noexcept { return params_.weight_scale; }
+    [[nodiscard]] std::uint64_t shard_bytes() const noexcept {
+        return params_.shard_rows * kNgramRowBytes;
+    }
     [[nodiscard]] std::uint64_t table_bytes() const noexcept {
         return params_.total_rows * kNgramRowBytes;
     }
     [[nodiscard]] std::uint64_t lookups() const noexcept { return lookups_; }
+    void note_lookups(std::uint64_t n) noexcept { lookups_ += n; }
+
+    // Reads shard `s` (0..127, `shard_bytes()` bytes) sequentially from disk into `dst` (used by
+    // ModelRuntime when uploading the PLE table directly into VRAM).
+    void read_shard(int s, void* dst) const;
+
+    // Releases host mmap regions once the table has been uploaded into VRAM.
+    void release_host_mappings();
+
+    // Starts a non-blocking sequential background reader to warm the Linux page cache when system
+    // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1).
+    void start_background_prewarm();
 
     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
+    // Uses multi-threaded parallel gathers for T >= 64 to saturate NVMe/DRAM concurrency.
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                        std::uint8_t* staging);
 
 private:
     struct MappedFile {
+        std::filesystem::path path;
         void* addr         = nullptr;
         std::size_t length = 0;
     };
+    struct ShardLocation {
+        std::filesystem::path path;
+        std::uint64_t offset = 0;
+        std::uint64_t bytes  = 0;
+    };
+
+    void ensure_gather_pool();
+    void stop_gather_pool();
+    void stop_prewarm();
+    void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
+                      std::size_t end) const noexcept;
 
     // Copies every shard into one anonymous buffer (8 reader threads) and drops their page cache.
     void load_resident(const std::vector<std::pair<const SafetensorsFile*, std::uint64_t>>& sources);
@@ -90,11 +124,29 @@ private:
     void warm_loop(const std::uint8_t* base, std::size_t bytes, int period_ms);
 
     PleParams params_{};
+    bool resident_ = false;  // qwengine-fast: table copied into anonymous RAM (load_resident)
     std::atomic<bool> warm_stop_{false};
     std::thread warm_;
     std::vector<MappedFile> mappings_;
+    std::vector<ShardLocation> shard_locs_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
     std::uint64_t lookups_ = 0;
+
+    // Lightweight persistent worker pool for parallel prefill gathers (T >= 64).
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_;
+    std::condition_variable pool_done_cv_;
+    std::vector<std::thread> workers_;
+    bool pool_stop_              = false;
+    std::uint64_t job_gen_       = 0;
+    std::size_t workers_pending_ = 0;
+    const std::uint64_t* job_ids_ = nullptr;
+    std::uint8_t* job_staging_    = nullptr;
+    std::size_t job_total_        = 0;
+
+    // Non-blocking sequential page-cache pre-warmer for host-RAM mode.
+    std::atomic<bool> prewarm_stop_{false};
+    std::thread prewarm_thread_;
 };
 
 }  // namespace qwengine::io

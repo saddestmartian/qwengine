@@ -706,4 +706,31 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
     draft_vocab_ = d_voc;
 }
 
+void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16,
+                                     cudaStream_t stream) {
+    if (!target.codes || !target.scales) {
+        throw std::invalid_argument("update_fp8_weight: null target");
+    }
+    if (target.bf16) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            const_cast<__nv_bfloat16*>(target.bf16), d_bf16,
+            std::size_t(target.n) * std::size_t(target.k) * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream));
+    }
+    kernels::quantize_bf16_to_fp8_row(d_bf16, target.n, target.k,
+                                      const_cast<std::uint8_t*>(target.codes),
+                                      const_cast<__nv_bfloat16*>(target.scales), stream);
+}
+
+void ModelWeights::update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16,
+                                      cudaStream_t stream) {
+    if (!target.data) {
+        throw std::invalid_argument("update_bf16_weight: null target");
+    }
+    CUDA_CHECK(cudaMemcpyAsync(
+        const_cast<__nv_bfloat16*>(target.data), d_bf16,
+        std::size_t(target.n) * std::size_t(target.k) * sizeof(__nv_bfloat16),
+        cudaMemcpyDeviceToDevice, stream));
+}
+
 }  // namespace qwengine::model

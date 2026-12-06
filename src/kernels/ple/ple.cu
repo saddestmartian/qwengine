@@ -61,6 +61,61 @@ __launch_bounds__(kDequantThreads) __global__
         *reinterpret_cast<const uint4*>(out);
 }
 
+// One CTA per token: 256 threads = 16 heads x 16 threads/head (each thread loads 8 FP8 bytes =
+// 128 B coalesced per half-warp directly from VRAM-resident PLE table and writes 8 BF16 outputs).
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel(
+    PleDeviceTable table, const std::int32_t* __restrict__ tokens,
+    const std::int32_t* __restrict__ history_dev, std::int32_t prev1_host, std::int32_t prev2_host,
+    __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens = pdl_coherent(tokens);
+    if (history_dev != nullptr) { history_dev = pdl_coherent(history_dev); }
+
+    const int t    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int head = tid >> 4;  // 0..15
+    const int sub  = tid & 15;  // 0..15 (8 bytes per thread -> 128 B row)
+
+    const std::int32_t p1 = history_dev != nullptr ? history_dev[0] : prev1_host;
+    const std::int32_t p2 = history_dev != nullptr ? history_dev[1] : prev2_host;
+
+    const std::int32_t x0     = tokens[t];
+    const std::int32_t h1     = (t == 0) ? p1 : tokens[t - 1];
+    const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
+    const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
+
+    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
+                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
+    const std::int64_t mixed  = (head < 8)
+                                    ? mixed2
+                                    : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
+    const std::uint64_t row =
+        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+
+    const std::uint8_t* src =
+        table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;
+    const uint2 q = *reinterpret_cast<const uint2*>(src);
+
+    const float scale            = table.weight_scale;
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        __nv_fp8x2_e4m3 lo, hi;
+        lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
+        hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
+        const float2 a = static_cast<float2>(lo);
+        const float2 b = static_cast<float2>(hi);
+        out[4 * i + 0] = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);
+        out[4 * i + 3] = __float2bfloat16_rn(b.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
 // ---------------------------------------------------------------- ple_mix
 
 inline constexpr int kMixThreads   = 256;
@@ -253,6 +308,23 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
     }
     CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
                           dim3(kDequantThreads), 0, stream, rows, weight_scale, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
+                        const std::int32_t* history_dev, std::int32_t prev1_host,
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
+    if (T == 0) { return; }
+    if (table.data == nullptr || tokens == nullptr || E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant: null table, tokens, or E");
+    }
+    if (reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument("ple_gather_dequant: table.data and E must be 16-byte aligned");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, history_dev, prev1_host,
+                          prev2_host, E));
     CUDA_CHECK(cudaGetLastError());
 }
 

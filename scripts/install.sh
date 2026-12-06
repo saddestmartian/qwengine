@@ -21,12 +21,14 @@ about 46.1 GB) into models/Qwen4-35B-A3B-NVFP4-Abliterated. The server runs with
 --download-only    only what downloading needs (uv, .tools/venv with huggingface_hub), then
                    download or resume the model; menu option 2.
 --update-from REV  used by bash setup.sh --update: reinstall the software steps, rebuild what
-                   changed in the engine, and download the model only when the manifest's model
-                   revision differs from the one at commit REV (or files are incomplete).
+                   changed in the engine, and offer to upgrade the model when an older version
+                   is installed (or finish downloading if files are incomplete).
 
 QWENGINE_MODEL_DIR (environment or ~/.config/qwengine/env) selects an existing download; a
-complete one is reused as is. When given in the environment it is saved to ~/.config/qwengine/env
-so the qwengine command serves from it.
+complete one is reused as is on fresh install. When given in the environment it is saved to
+~/.config/qwengine/env so the qwengine command serves from it.
+QWENGINE_UPGRADE_MODEL=1|0 sets the answer to the model upgrade prompt during --update-from
+without prompting (1 upgrades to the pinned revision, 0 keeps the current local model).
 QWENGINE_GPU_PROFILE=0 skips (and removes) the NVIDIA application profile written to
 ~/.nv/nvidia-application-profiles-rc.d/50-qwengine (enables P0 memory clocks on driver >= 595).
 CUDAHOSTCXX selects the host compiler nvcc uses; by default CXX when set, else the first of
@@ -78,7 +80,7 @@ existing_parent() {
 
 # ---- checks before any change ----------------------------------------------------------------------
 
-[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'qwengine requires Linux x86_64 with an NVIDIA RTX 5090.'
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'qwengine requires Linux x86_64 with an NVIDIA Blackwell GPU (sm_120a, >= 32 GB VRAM).'
 for command in git curl; do
   command -v "$command" >/dev/null || fail "Missing $command. Install it, or run bash setup.sh and choose 1."
 done
@@ -97,7 +99,7 @@ if [[ "$MODE" != download ]]; then
   [[ "$driver_major" =~ ^[0-9]+$ ]] || fail "Cannot read the NVIDIA driver version from nvidia-smi ($driver)."
   (( driver_major >= MIN_DRIVER )) || fail "NVIDIA driver $driver is too old: qwengine is built with CUDA 13, which needs driver $MIN_DRIVER or newer. Update the driver, then rerun."
   if ! awk -F', ' -v min="$MIN_GPU_MIB" '$3 == "12.0" && $4 + 0 >= min {found = 1} END {exit !found}' <<< "$gpus"; then
-    confirm 'qwengine targets a 32 GB RTX 5090 (compute capability 12.0, sm_120a); its kernels do not run on other GPUs, and the served 262,144-token context needs about 24 GiB of GPU memory.'
+    confirm 'qwengine targets an NVIDIA Blackwell GPU (compute capability 12.0, sm_120a, >= 32 GB VRAM such as RTX 5090 or RTX PRO 6000); its kernels do not run on other GPUs, and the served 262,144-token context needs about 24 GiB of GPU memory.'
   fi
 fi
 
@@ -163,17 +165,22 @@ for value in (
     runtime["cuda"],
     " ".join(runtime["cuda_packages"]),
     " ".join(runtime["build_tools"]),
+    model.get("version", ""),
+    model.get("release_notes", ""),
 ):
     print(value)
 PY
 )
-[[ ${#pin[@]} == 9 ]] || fail 'Cannot read runtime-manifest.json.'
+[[ ${#pin[@]} == 11 ]] || fail 'Cannot read runtime-manifest.json.'
 REVISION="${pin[0]}"
 MODEL_DIR="${model_setting:-models/${pin[1]}}"
 [[ "$MODEL_DIR" == /* ]] || MODEL_DIR="$ROOT/$MODEL_DIR"
 CUDA_VERSION="${pin[6]}"
 read -r -a CUDA_PACKAGES <<< "${pin[7]}"
 read -r -a BUILD_TOOLS <<< "${pin[8]}"
+MODEL_VERSION="${pin[9]}"
+MODEL_NOTES="${pin[10]}"
+HASH_CACHE="$ROOT/.tools/model-hashes.json"
 
 model_missing_bytes() {
   "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" <<'PY'
@@ -195,16 +202,223 @@ print(missing)
 PY
 }
 
+# Check whether an existing complete MODEL_DIR matches the pinned manifest hashes.
+# Uses a (size, mtime_ns) -> sha256 cache under build-install/ so repeat updates are instant.
+# When a previous manifest JSON is passed via stdin and has a different revision, only files
+# whose manifest pin changed are hashed first (e.g. ~14.8 GB instead of all 46.1 GB).
+inspect_model_upgrade() {
+  "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" "$HASH_CACHE" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+import sys
+
+manifest_path, model_dir, cache_path = sys.argv[1:4]
+with open(manifest_path, encoding="utf-8") as stream:
+    model = json.load(stream)["model"]
+files = model["files"]
+
+prev_raw = sys.stdin.read().strip()
+prev_files = None
+if prev_raw:
+    try:
+        prev_model = json.loads(prev_raw)["model"]
+        if prev_model.get("revision") != model["revision"]:
+            prev_files = prev_model.get("files", {})
+    except Exception:
+        prev_files = None
+
+real_dir = os.path.realpath(model_dir)
+cache_all = {}
+try:
+    with open(cache_path, encoding="utf-8") as stream:
+        loaded = json.load(stream)
+        if isinstance(loaded, dict):
+            cache_all = loaded
+except Exception:
+    pass
+dir_cache = cache_all.get(real_dir, {})
+if not isinstance(dir_cache, dict):
+    dir_cache = {}
+
+# Decide which files to inspect: changed pins when upgrading across manifest revisions, else all.
+if prev_files is not None:
+    targets = [name for name, pin in files.items() if prev_files.get(name) != pin]
+    if not targets:
+        targets = list(files)
+else:
+    targets = list(files)
+
+stats = {}
+to_hash = []
+for name in targets:
+    path = os.path.join(model_dir, name)
+    st = os.stat(path)
+    stats[name] = (st.st_size, st.st_mtime_ns)
+    entry = dir_cache.get(name)
+    if (
+        isinstance(entry, dict)
+        and entry.get("size") == st.st_size
+        and entry.get("mtime_ns") == st.st_mtime_ns
+        and isinstance(entry.get("sha256"), str)
+    ):
+        continue
+    to_hash.append(name)
+
+if to_hash:
+    total_gb = sum(files[n]["size"] for n in to_hash) / 1e9
+    print(
+        f"Checking {len(to_hash)} existing model file{'s' if len(to_hash) != 1 else ''} "
+        f"({total_gb:.1f} GB) against revision {model['revision'][:12]}...",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    def digest_one(name):
+        with open(os.path.join(model_dir, name), "rb") as stream:
+            return name, hashlib.file_digest(stream, "sha256").hexdigest()
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        for name, digest in pool.map(digest_one, to_hash):
+            size, mtime_ns = stats[name]
+            dir_cache[name] = {"size": size, "mtime_ns": mtime_ns, "sha256": digest}
+
+    try:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        cache_all[real_dir] = dir_cache
+        tmp = f"{cache_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as stream:
+            json.dump(cache_all, stream, indent=2)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+changed = []
+for name in targets:
+    if dir_cache.get(name, {}).get("sha256") != files[name]["sha256"]:
+        changed.append(name)
+
+changed_bytes = sum(files[name]["size"] for name in changed)
+kept_bytes = sum(pin["size"] for name, pin in files.items() if name not in changed)
+print(len(changed))
+print(len(files))
+print(changed_bytes)
+print(kept_bytes)
+PY
+}
+
+record_verified_model_hashes() {
+  "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" "$HASH_CACHE" <<'PY'
+import json
+import os
+import sys
+
+manifest_path, model_dir, cache_path = sys.argv[1:4]
+with open(manifest_path, encoding="utf-8") as stream:
+    files = json.load(stream)["model"]["files"]
+real_dir = os.path.realpath(model_dir)
+cache_all = {}
+try:
+    with open(cache_path, encoding="utf-8") as stream:
+        loaded = json.load(stream)
+        if isinstance(loaded, dict):
+            cache_all = loaded
+except Exception:
+    pass
+dir_cache = {}
+for name, pin in files.items():
+    st = os.stat(os.path.join(model_dir, name))
+    if st.st_size != pin["size"]:
+        sys.exit(0)
+    dir_cache[name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": pin["sha256"]}
+try:
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    cache_all[real_dir] = dir_cache
+    tmp = f"{cache_path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump(cache_all, stream, indent=2)
+    os.replace(tmp, cache_path)
+except OSError:
+    pass
+PY
+}
+
 missing_bytes="$(model_missing_bytes)"
 download=1
+upgrade_bytes="$missing_bytes"
+model_upgrade_offered=0
+model_upgrade_declined=0
+model_upgrade_files=0
+model_total_files=0
+model_kept_bytes=0
 if [[ "$MODE" != download && "$missing_bytes" == 0 ]]; then
   if [[ "$MODE" == update ]]; then
-    previous_revision=""
+    prev_manifest=""
     if [[ -n "$UPDATE_FROM" ]]; then
-      previous_revision="$(git -C "$ROOT" show "$UPDATE_FROM:runtime-manifest.json" 2>/dev/null \
-        | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["model"]["revision"])' 2>/dev/null)" || previous_revision=""
+      prev_manifest="$(git -C "$ROOT" show "$UPDATE_FROM:runtime-manifest.json" 2>/dev/null)" || prev_manifest=""
     fi
-    [[ "$previous_revision" != "$REVISION" ]] || download=0
+    mapfile -t upgrade_info < <(printf '%s' "$prev_manifest" | inspect_model_upgrade)
+    [[ ${#upgrade_info[@]} == 4 ]] || fail 'Cannot inspect existing model files.'
+    model_upgrade_files="${upgrade_info[0]:-0}"
+    model_total_files="${upgrade_info[1]:-0}"
+    upgrade_bytes="${upgrade_info[2]:-0}"
+    model_kept_bytes="${upgrade_info[3]:-0}"
+    if (( model_upgrade_files == 0 )); then
+      download=0
+    else
+      model_upgrade_offered=1
+      upgrade_gb="$("$PYTHON" -c "import sys; print(f'{int(sys.argv[1]) / 1e9:.1f}')" "$upgrade_bytes")"
+      kept_gb="$("$PYTHON" -c "import sys; print(f'{int(sys.argv[1]) / 1e9:.1f}')" "$model_kept_bytes")"
+      printf '\nA newer abliterated model version is available%s (revision %s):\n' \
+        "${MODEL_VERSION:+ ($MODEL_VERSION)}" "${REVISION:0:12}"
+      if [[ -n "$MODEL_NOTES" ]]; then
+        printf '  %s\n' "$MODEL_NOTES"
+      fi
+      printf '  Folder: %s\n' "$MODEL_DIR"
+      printf '  Delta download: %d of %d files (%s GB); %s GB of unchanged shards are kept.\n' \
+        "$model_upgrade_files" "$model_total_files" "$upgrade_gb" "$kept_gb"
+      printf '  Your current replaced shard(s) will be moved to %s.previous-<time>/ (not deleted).\n' "$MODEL_DIR"
+      upgrade_choice="${QWENGINE_UPGRADE_MODEL:-}"
+      if [[ -n "$upgrade_choice" ]]; then
+        case "$upgrade_choice" in
+          1|y|Y|yes|YES|true|TRUE)
+            echo 'QWENGINE_UPGRADE_MODEL is enabled: upgrading the model.'
+            download=1
+            ;;
+          0|n|N|no|NO|false|FALSE)
+            echo 'QWENGINE_UPGRADE_MODEL=0: keeping your existing local model.'
+            download=0
+            model_upgrade_declined=1
+            ;;
+          *)
+            fail "Invalid QWENGINE_UPGRADE_MODEL value: $upgrade_choice (expected 1 or 0)."
+            ;;
+        esac
+      elif [[ -t 0 ]]; then
+        while true; do
+          read -r -p 'Upgrade to the newer, lower-KLD abliterated model now? [Y/n] ' answer || answer="n"
+          case "$answer" in
+            ""|y|Y|yes|YES)
+              download=1
+              break
+              ;;
+            n|N|no|NO)
+              download=0
+              model_upgrade_declined=1
+              break
+              ;;
+            *)
+              echo 'Please answer y or n.'
+              ;;
+          esac
+        done
+      else
+        echo 'Non-interactive shell: keeping your existing local model (set QWENGINE_UPGRADE_MODEL=1 or run bash setup.sh option 2 to upgrade).'
+        download=0
+        model_upgrade_declined=1
+      fi
+    fi
   elif [[ -n "$model_setting" ]]; then
     download=0
   fi
@@ -224,8 +438,8 @@ if [[ "$MODE" != download ]]; then
   [[ -f "$CUDA_HOME/lib/libcublasLt.so.13" && -x "$TOOLS/bin/cmake" ]] || add_need "$ROOT" $(( 3 * 1048576 ))
   [[ -x "$SERVER" ]] || add_need "$ROOT" 1048576
 fi
-if [[ "$download" == 1 && "$missing_bytes" != 0 ]]; then
-  add_need "$MODEL_DIR" $(( missing_bytes / 1024 + 1048576 ))
+if [[ "$download" == 1 && "$upgrade_bytes" != 0 ]]; then
+  add_need "$MODEL_DIR" $(( upgrade_bytes / 1024 + 1048576 ))
 fi
 for device in "${!need_kib[@]}"; do
   free_kib="$(df -Pk -- "${where[$device]}" | awk 'NR == 2 {print $4}')"
@@ -356,11 +570,22 @@ fi
 # ---- model -------------------------------------------------------------------------------------------
 
 if [[ "$download" == 1 ]]; then
-  printf '\nDownloading and verifying the model at revision %s (about %s GB) into %s...\n' "${REVISION:0:12}" "${pin[2]}" "$MODEL_DIR"
+  if [[ "$model_upgrade_offered" == 1 ]]; then
+    upgrade_gb="$("$PYTHON" -c "import sys; print(f'{int(sys.argv[1]) / 1e9:.1f}')" "$upgrade_bytes")"
+    printf '\nUpgrading %d of %d model files (~%s GB) to revision %s in %s...\n' \
+      "$model_upgrade_files" "$model_total_files" "$upgrade_gb" "${REVISION:0:12}" "$MODEL_DIR"
+  else
+    printf '\nDownloading and verifying the model at revision %s (about %s GB) into %s...\n' "${REVISION:0:12}" "${pin[2]}" "$MODEL_DIR"
+  fi
   "$PYTHON" "$ROOT/scripts/download_model.py" --model-dir "$MODEL_DIR" \
     || fail 'The model download did not finish. Run it again to resume (bash setup.sh, option 2).'
+  record_verified_model_hashes
+elif [[ "$model_upgrade_declined" == 1 ]]; then
+  printf '\nKept your existing model in %s.\n' "$MODEL_DIR"
+  printf 'You can upgrade to the lower-KLD%s model later via qwengine update or bash setup.sh (option 2).\n' \
+    "${MODEL_VERSION:+ $MODEL_VERSION}"
 elif [[ "$MODE" == update ]]; then
-  printf '\nThe model is unchanged (revision %s) and complete in %s.\n' "${REVISION:0:12}" "$MODEL_DIR"
+  printf '\nThe model is up to date (revision %s) in %s.\n' "${REVISION:0:12}" "$MODEL_DIR"
 else
   printf '\nUsing the complete existing download in %s (file sizes match revision %s).\n' "$MODEL_DIR" "${REVISION:0:12}"
   printf 'Check its hashes with: %q %q --model-dir %q --verify-only\n' "$PYTHON" "$ROOT/scripts/download_model.py" "$MODEL_DIR"

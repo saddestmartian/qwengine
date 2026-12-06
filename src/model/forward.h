@@ -7,6 +7,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/ple/ple.h"
 #include "model/dflash_weights.h"
 #include "model/dmtp_weights.h"
 #include "model/state.h"
@@ -40,12 +41,16 @@ struct RuntimeAblation {
 enum class Pass : uint8_t { Prefill, Decode, Verify };
 
 struct StepIo {
-    int32_t T                = 0;
-    const int32_t* tokens    = nullptr;  // device [T]
-    const int32_t* positions = nullptr;  // device [T], consecutive
-    Pass pass                = Pass::Prefill;
+    int32_t T                      = 0;
+    const int32_t* tokens          = nullptr;  // device [T]
+    const int32_t* positions       = nullptr;  // device [T], consecutive
+    Pass pass                      = Pass::Prefill;
     // Prefill only: host copy of positions[T-1] (sizes the indexer score grid).
-    int32_t last_position    = 0;
+    int32_t last_position          = 0;
+    // VRAM-resident PLE n-gram history: device [2] {prev1, prev2} for graphs, or host scalars for prefill.
+    const int32_t* ple_history_dev = nullptr;
+    int32_t ple_prev1              = dims::kEosToken;
+    int32_t ple_prev2              = dims::kEosToken;
 };
 
 struct ForwardContext {
@@ -54,6 +59,7 @@ struct ForwardContext {
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
     float ple_weight_scale               = 1.0f;
+    kernels::PleDeviceTable ple_device_table{};      // non-null data -> GPU-resident PLE gather+dequant
     bool dense_bf16                      = false;
     kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;
     kernels::CublasLtContext* cublas     = nullptr;
@@ -80,6 +86,12 @@ public:
     // with ws.mix BF16 [T][2048] valid on device.
     void set_gr_read_hook(std::function<void(int32_t layer, int32_t kind, int32_t T)> hook) {
         gr_read_hook_ = std::move(hook);
+    }
+    // Optional prefill probe: called after stream sync right before out_proj/o_proj (kind=0, K=4096)
+    // and shared_expert.down_proj (kind=1, K=512) with the BF16 [T][K] input valid on device.
+    void set_proj_in_hook(
+        std::function<void(int32_t layer, int32_t kind, const __nv_bfloat16* x, int32_t K, int32_t T)> hook) {
+        proj_in_hook_ = std::move(hook);
     }
 
     void embed(const StepIo& io, cudaStream_t s);
@@ -152,6 +164,7 @@ private:
     cudaEvent_t aux_fork_ = nullptr;
     cudaEvent_t aux_join_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
+    std::function<void(int32_t, int32_t, const __nv_bfloat16*, int32_t, int32_t)> proj_in_hook_;
 };
 
 }  // namespace qwengine::model

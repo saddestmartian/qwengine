@@ -152,6 +152,8 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
 
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
+    void update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
+    void update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
     [[nodiscard]] const std::int32_t* draft_vocab() const noexcept { return draft_vocab_; }
 

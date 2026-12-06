@@ -2,15 +2,18 @@
 // Loads the model once into VRAM and serves tokenize / capture_reads / set_ablation / generate /
 // logprobs_topk / kld_against commands over stdin/stdout (all diagnostics go to stderr).
 
+#include "ablate_kernels.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "core/safetensors.h"
 #include "kernels/head/head.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 #include "model/step_kernels.h"
 #include "text/frontend.h"
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
@@ -25,11 +28,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -100,8 +105,10 @@ qwengine::ChatRole parse_role(std::string_view role) {
 
 struct CliArgs {
     std::filesystem::path model_dir;
-    int32_t max_context   = 16384;
-    int32_t prefill_chunk = 2048;
+    std::filesystem::path dflash_dir;
+    bool dflash_use_draft_head = true;
+    int32_t max_context        = 16384;
+    int32_t prefill_chunk      = 2048;
     qwengine::kernels::QsaKvFormat kv = qwengine::kernels::QsaKvFormat::K8V8;
     bool dense_bf16 = false;
     bool mtp        = true;
@@ -119,6 +126,10 @@ CliArgs parse_args(int argc, char** argv) {
         };
         if (a == "--model-dir") {
             args.model_dir = need("--model-dir");
+        } else if (a == "--dflash-dir") {
+            args.dflash_dir = need("--dflash-dir");
+        } else if (a == "--no-dflash-draft-head") {
+            args.dflash_use_draft_head = false;
         } else if (a == "--ctx") {
             args.max_context = std::stoi(need("--ctx"));
         } else if (a == "--prefill-chunk") {
@@ -145,26 +156,37 @@ CliArgs parse_args(int argc, char** argv) {
     return args;
 }
 
+void cublas_check(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(what) + ": cublas error " + std::to_string(int(st)));
+    }
+}
+
 class AblationWorker {
 public:
     explicit AblationWorker(const CliArgs& args)
-        : frontend_(qwengine::text::Frontend::load(
+        : model_dir_(args.model_dir),
+          frontend_(qwengine::text::Frontend::load(
               resolve_tokenizer_dir(args.model_dir),
               qwengine::text::FrontendOptions{{}, std::uint32_t(args.max_context)})),
           rt_([&] {
               qwengine::model::RuntimeOptions ropt;
-              ropt.model_dir     = args.model_dir;
-              ropt.max_context   = args.max_context;
-              ropt.prefill_chunk = args.prefill_chunk;
-              ropt.kv            = args.kv;
-              ropt.dense_bf16    = args.dense_bf16;
-              ropt.mtp           = args.mtp;
-              ropt.logit_rows    = 16;
-              ropt.read_threads  = args.read_threads;
+              ropt.model_dir             = args.model_dir;
+              ropt.dflash_dir            = args.dflash_dir;
+              ropt.dflash_use_draft_head = args.dflash_use_draft_head;
+              ropt.max_context           = args.max_context;
+              ropt.prefill_chunk         = args.prefill_chunk;
+              ropt.kv                    = args.kv;
+              ropt.dense_bf16            = args.dense_bf16;
+              ropt.mtp                   = args.mtp && args.dflash_dir.empty();
+              ropt.logit_rows            = 16;
+              ropt.read_threads          = args.read_threads;
               return ropt;
           }()),
-          runner_(rt_, args.graphs, args.mtp) {
+          runner_(rt_, args.graphs, rt_.options().mtp, false, rt_.has_dflash()) {
         using namespace qwengine::dims;
+        cublas_check(cublasCreate(&cublas_), "cublasCreate");
+        cublas_check(cublasSetStream(cublas_, rt_.stream()), "cublasSetStream");
         // Allocate persistent rank-2 ablation buffers in VRAM.
         d_dir_attn_  = qwengine::DeviceBuffer(sizeof(float) * kLayers * kHidden);
         d_dir_mlp_   = qwengine::DeviceBuffer(sizeof(float) * kLayers * kHidden);
@@ -207,15 +229,24 @@ public:
         runner_.set_sampling(greedy);
     }
 
+    ~AblationWorker() {
+        if (cublas_) cublasDestroy(cublas_);
+    }
+
     json handle(const json& req) {
         const std::string cmd = req.at("cmd").get<std::string>();
         if (cmd == "ping") return {{"ok", true}, {"summary", rt_.summary()}};
         if (cmd == "tokenize") return cmd_tokenize(req);
         if (cmd == "capture_reads") return cmd_capture_reads(req);
+        if (cmd == "capture_proj_cov") return cmd_capture_proj_cov(req);
+        if (cmd == "capture_proj_rows") return cmd_capture_proj_rows(req);
         if (cmd == "set_ablation") return cmd_set_ablation(req);
+        if (cmd == "patch_weights") return cmd_patch_weights(req);
+        if (cmd == "reset_weights") return cmd_reset_weights();
         if (cmd == "generate") return cmd_generate(req);
         if (cmd == "logprobs_topk") return cmd_logprobs_topk(req);
         if (cmd == "kld_against") return cmd_kld_against(req);
+        if (cmd == "score_prompt_logits") return cmd_score_prompt_logits(req);
         throw std::invalid_argument("unknown cmd: " + cmd);
     }
 
@@ -453,6 +484,7 @@ private:
         json gen_lens   = json::array();
         json out_ids    = json::array();
 
+        const bool use_spec     = req.value("spec", true);
         int64_t total_gen = 0;
         for (std::size_t idx = 0; idx < prompts.size(); ++idx) {
             auto ids = prompts[idx].get<std::vector<int32_t>>();
@@ -476,7 +508,7 @@ private:
                 const int32_t rem_ctx = rt_.options().max_context - rt_.position();
                 if (rem_ctx <= 0) break;
                 int32_t k = 0;
-                if (runner_.mtp() && r.mtp_count > 0 && rem_ctx > 1) {
+                if (use_spec && (runner_.mtp() || runner_.dflash()) && r.mtp_count > 0 && rem_ctx > 1) {
                     k = std::min<int32_t>(r.mtp_count, rem_ctx - 1);
                 }
                 r = runner_.step(anchor, std::span<const int32_t>(r.mtp_drafts, std::size_t(k)),
@@ -609,8 +641,9 @@ private:
         using namespace qwengine::dims;
         const auto t0           = Clock::now();
         const int32_t K         = req.value("k", 64);
-        const std::string fvals = req.at("ref_vals").get<std::string>();
-        const std::string fids  = req.at("ref_ids").get<std::string>();
+        const std::string fvals   = req.at("ref_vals").get<std::string>();
+        const std::string fids    = req.at("ref_ids").get<std::string>();
+        const std::string out_pos = req.value("out_per_pos", "");
         if (K <= 0 || K > kMaxK) throw std::invalid_argument("k must be in [1, 256]");
 
         const auto& seqs = req.at("seqs");
@@ -632,6 +665,8 @@ private:
         double sum_kld  = 0.0;
         int64_t agree   = 0;
         std::size_t cursor = 0;
+        std::vector<float> per_pos;
+        if (!out_pos.empty()) per_pos.resize(total_pos, 0.0f);
 
         for (const auto& s : seqs) {
             auto ids         = s.at("ids").get<std::vector<int32_t>>();
@@ -681,7 +716,9 @@ private:
                         const double q_tail = std::max(1e-12, 1.0 - q_sum);
                         kl += p_tail * std::log(p_tail / q_tail);
                     }
-                    sum_kld += std::max(0.0, kl);
+                    const double kl_pos = std::max(0.0, kl);
+                    sum_kld += kl_pos;
+                    if (!per_pos.empty()) per_pos[cursor + std::size_t(r)] = float(kl_pos);
                 }
                 cursor += std::size_t(cnt);
             };
@@ -693,6 +730,7 @@ private:
         if (cursor != total_pos) {
             throw std::runtime_error("kld_against cursor mismatch");
         }
+        if (!out_pos.empty()) write_bin(out_pos, per_pos);
         return {
             {"ok", true},
             {"mean_kld", total_pos > 0 ? sum_kld / double(total_pos) : 0.0},
@@ -702,9 +740,493 @@ private:
         };
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Extended research commands: covariance capture, per-row capture, exact in-place weight
+    // patching (BF16 -> FP8-row), and fast prompt-logit scoring.
+
+    json cmd_capture_proj_cov(const json& req) {
+        using namespace qwengine::dims;
+        const auto t0              = Clock::now();
+        const auto& seqs           = req.at("seqs");
+        const auto layers          = req.at("layers").get<std::vector<int32_t>>();
+        const std::string kind     = req.at("kind").get<std::string>();
+        const std::string out_cov  = req.at("out_cov").get<std::string>();
+        const std::string out_mean = req.at("out_mean").get<std::string>();
+        if (layers.empty()) throw std::invalid_argument("capture_proj_cov: empty layers");
+
+        int32_t K = 0;
+        int hook_mode = 0;  // 0=proj_in(0), 1=proj_in(1)+gate, 2=proj_in(1) raw, 3=gr_read(0), 4=gr_read(1)
+        if (kind == "attn_out") { K = kGdnValueDim; hook_mode = 0; }
+        else if (kind == "shared_down") { K = kSharedInter; hook_mode = 1; }
+        else if (kind == "shared_down_raw") { K = kSharedInter; hook_mode = 2; }
+        else if (kind == "attn_mix") { K = kHidden; hook_mode = 3; }
+        else if (kind == "mlp_mix") { K = kHidden; hook_mode = 4; }
+        else throw std::invalid_argument("capture_proj_cov: unknown kind: " + kind);
+
+        std::array<int32_t, kLayers> layer_slot;
+        layer_slot.fill(-1);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i] < 0 || layers[i] >= kLayers) throw std::invalid_argument("invalid layer");
+            layer_slot[std::size_t(layers[i])] = int32_t(i);
+        }
+
+        const std::size_t n_slots = layers.size();
+        const std::size_t kk      = std::size_t(K) * std::size_t(K);
+        const int32_t max_chunk   = rt_.options().prefill_chunk;
+
+        qwengine::DeviceBuffer d_cov(n_slots * kk * sizeof(float));
+        qwengine::DeviceBuffer d_sum(n_slots * std::size_t(K) * sizeof(float));
+        qwengine::DeviceBuffer d_x_f32(std::size_t(max_chunk) * std::size_t(K) * sizeof(float));
+        qwengine::DeviceBuffer d_ones(std::size_t(max_chunk) * sizeof(float));
+        d_cov.fill(0);
+        d_sum.fill(0);
+        qwengine::ablate::fill_f32(static_cast<float*>(d_ones.p), 1.0f, std::size_t(max_chunk), rt_.stream());
+
+        int32_t cur_lo = 0, cur_hi = 0;
+        const float one = 1.0f;
+
+        auto accumulate = [&](int32_t slot, const __nv_bfloat16* x_dev, int32_t T, bool apply_shared_gate) {
+            const int32_t pos0 = rt_.position();
+            const int32_t a    = std::max(pos0, cur_lo);
+            const int32_t b    = std::min(pos0 + T, cur_hi);
+            if (a >= b) return;
+            const int32_t cnt = b - a;
+            const int32_t off = a - pos0;
+            const float* gate = apply_shared_gate
+                                    ? (rt_.ws().router + std::size_t(off) * kRouterRows + kExperts)
+                                    : nullptr;
+            auto* xf = static_cast<float*>(d_x_f32.p);
+            qwengine::ablate::bf16_to_f32_rows(x_dev + std::size_t(off) * std::size_t(K), xf, cnt, K,
+                                               gate, kRouterRows, rt_.stream());
+            float* cov_p = static_cast<float*>(d_cov.p) + std::size_t(slot) * kk;
+            float* sum_p = static_cast<float*>(d_sum.p) + std::size_t(slot) * std::size_t(K);
+            cublas_check(cublasSgemm(cublas_, CUBLAS_OP_N, CUBLAS_OP_T, K, K, cnt, &one, xf, K, xf, K,
+                                     &one, cov_p, K),
+                         "capture_proj_cov sgemm");
+            cublas_check(cublasSgemv(cublas_, CUBLAS_OP_N, K, cnt, &one, xf, K,
+                                     static_cast<const float*>(d_ones.p), 1, &one, sum_p, 1),
+                         "capture_proj_cov sgemv");
+        };
+
+        if (hook_mode <= 2) {
+            const int32_t want_kind = (hook_mode == 0) ? 0 : 1;
+            const bool use_gate     = (hook_mode == 1);
+            rt_.forward().set_proj_in_hook(
+                [&, want_kind, use_gate](int32_t layer, int32_t knd, const __nv_bfloat16* x,
+                                         int32_t /*xK*/, int32_t T) {
+                    if (knd != want_kind) return;
+                    const int32_t slot = layer_slot[std::size_t(layer)];
+                    if (slot < 0) return;
+                    accumulate(slot, x, T, use_gate);
+                });
+        } else {
+            const int32_t want_kind = (hook_mode == 3) ? 0 : 1;
+            rt_.forward().set_gr_read_hook([&, want_kind](int32_t layer, int32_t knd, int32_t T) {
+                if (knd != want_kind) return;
+                const int32_t slot = layer_slot[std::size_t(layer)];
+                if (slot < 0) return;
+                accumulate(slot, rt_.ws().mix, T, false);
+            });
+        }
+
+        int64_t total_tokens = 0;
+        try {
+            for (const auto& s : seqs) {
+                auto ids = s.at("ids").get<std::vector<int32_t>>();
+                const int32_t len = int32_t(ids.size());
+                cur_lo = std::max<int32_t>(0, s.value("start", 0));
+                cur_hi = std::min<int32_t>(len, s.value("end", len));
+                if (cur_lo >= cur_hi) continue;
+                total_tokens += int64_t(cur_hi - cur_lo);
+                rt_.reset_sequence();
+                rt_.prefill(ids);
+            }
+        } catch (...) {
+            rt_.forward().set_proj_in_hook({});
+            rt_.forward().set_gr_read_hook({});
+            throw;
+        }
+        rt_.forward().set_proj_in_hook({});
+        rt_.forward().set_gr_read_hook({});
+
+        if (total_tokens > 0) {
+            const float inv = float(1.0 / double(total_tokens));
+            qwengine::ablate::scale_f32_inplace(static_cast<float*>(d_cov.p), inv, n_slots * kk,
+                                                rt_.stream());
+            qwengine::ablate::scale_f32_inplace(static_cast<float*>(d_sum.p), inv,
+                                                n_slots * std::size_t(K), rt_.stream());
+        }
+        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+
+        std::vector<float> h_cov(n_slots * kk);
+        std::vector<float> h_mean(n_slots * std::size_t(K));
+        CUDA_CHECK(cudaMemcpy(h_cov.data(), d_cov.p, h_cov.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_mean.data(), d_sum.p, h_mean.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        write_bin(out_cov, h_cov);
+        write_bin(out_mean, h_mean);
+        return {{"ok", true}, {"tokens", total_tokens}, {"layers", layers.size()}, {"K", K},
+                {"seconds", elapsed_sec(t0)}};
+    }
+
+    json cmd_capture_proj_rows(const json& req) {
+        using namespace qwengine::dims;
+        const auto t0              = Clock::now();
+        const auto& seqs           = req.at("seqs");
+        const auto layers          = req.at("layers").get<std::vector<int32_t>>();
+        const std::string kind     = req.at("kind").get<std::string>();
+        const std::string out_rows = req.at("out_rows").get<std::string>();
+        if (layers.empty()) throw std::invalid_argument("capture_proj_rows: empty layers");
+
+        int32_t K = 0;
+        int hook_mode = 0;  // 0=attn_out, 1=shared_down+gate, 2=shared_down_raw, 3=attn_mix, 4=mlp_mix, 5=after_x, 6=after_x4
+        if (kind == "attn_out") { K = kGdnValueDim; hook_mode = 0; }
+        else if (kind == "shared_down") { K = kSharedInter; hook_mode = 1; }
+        else if (kind == "shared_down_raw") { K = kSharedInter; hook_mode = 2; }
+        else if (kind == "attn_mix") { K = kHidden; hook_mode = 3; }
+        else if (kind == "mlp_mix") { K = kHidden; hook_mode = 4; }
+        else if (kind == "after_x") { K = kHidden; hook_mode = 5; }
+        else if (kind == "after_x4") { K = kStreamHidden; hook_mode = 6; }
+        else throw std::invalid_argument("capture_proj_rows: unknown kind: " + kind);
+
+        std::array<int32_t, kLayers> layer_slot;
+        layer_slot.fill(-1);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i] < 0 || layers[i] >= kLayers) throw std::invalid_argument("invalid layer");
+            layer_slot[std::size_t(layers[i])] = int32_t(i);
+        }
+
+        std::size_t total_rows = 0;
+        for (const auto& s : seqs) total_rows += s.at("positions").size();
+
+        const std::size_t n_slots = layers.size();
+        std::vector<float> out(n_slots * total_rows * std::size_t(K), 0.0f);
+        std::vector<__nv_bfloat16> h_bf16(static_cast<std::size_t>(K));
+        std::vector<float> h_x4(kStreamHidden);
+
+        std::vector<std::pair<int32_t, std::size_t>> cur_pos;  // (token_pos, global_row_idx)
+        auto copy_bf16_rows = [&](int32_t slot, const __nv_bfloat16* x_dev, int32_t T, bool use_gate) {
+            const int32_t pos0 = rt_.position();
+            for (const auto& [p, row_idx] : cur_pos) {
+                if (p < pos0 || p >= pos0 + T) continue;
+                const int32_t loc = p - pos0;
+                CUDA_CHECK(cudaMemcpy(h_bf16.data(), x_dev + std::size_t(loc) * std::size_t(K),
+                                      sizeof(__nv_bfloat16) * std::size_t(K), cudaMemcpyDeviceToHost));
+                float scale = 1.0f;
+                if (use_gate) {
+                    float g_logit = 0.0f;
+                    CUDA_CHECK(cudaMemcpy(&g_logit,
+                                          rt_.ws().router + std::size_t(loc) * kRouterRows + kExperts,
+                                          sizeof(float), cudaMemcpyDeviceToHost));
+                    scale = 1.0f / (1.0f + std::exp(-g_logit));
+                }
+                float* dst = out.data() + (std::size_t(slot) * total_rows + row_idx) * std::size_t(K);
+                for (int32_t d = 0; d < K; ++d) dst[d] = __bfloat162float(h_bf16[std::size_t(d)]) * scale;
+            }
+        };
+
+        qwengine::model::PrefillHooks hooks;
+        if (hook_mode <= 2) {
+            const int32_t want_kind = (hook_mode == 0) ? 0 : 1;
+            const bool use_gate     = (hook_mode == 1);
+            rt_.forward().set_proj_in_hook(
+                [&, want_kind, use_gate](int32_t layer, int32_t knd, const __nv_bfloat16* x,
+                                         int32_t /*xK*/, int32_t T) {
+                    if (knd != want_kind) return;
+                    const int32_t slot = layer_slot[std::size_t(layer)];
+                    if (slot >= 0) copy_bf16_rows(slot, x, T, use_gate);
+                });
+        } else if (hook_mode <= 4) {
+            const int32_t want_kind = (hook_mode == 3) ? 0 : 1;
+            rt_.forward().set_gr_read_hook([&, want_kind](int32_t layer, int32_t knd, int32_t T) {
+                if (knd != want_kind) return;
+                const int32_t slot = layer_slot[std::size_t(layer)];
+                if (slot >= 0) copy_bf16_rows(slot, rt_.ws().mix, T, false);
+            });
+        } else {
+            hooks.after_layer = [&](int32_t layer, int32_t p0, int32_t T) {
+                if (layer < 0) return;
+                const int32_t slot = layer_slot[std::size_t(layer)];
+                if (slot < 0) return;
+                for (const auto& [p, row_idx] : cur_pos) {
+                    if (p < p0 || p >= p0 + T) continue;
+                    const int32_t loc = p - p0;
+                    CUDA_CHECK(cudaMemcpy(h_x4.data(),
+                                          rt_.ws().X + std::size_t(loc) * std::size_t(kStreamHidden),
+                                          sizeof(float) * kStreamHidden, cudaMemcpyDeviceToHost));
+                    float* dst = out.data() + (std::size_t(slot) * total_rows + row_idx) * std::size_t(K);
+                    if (hook_mode == 5) {
+                        for (int32_t d = 0; d < kHidden; ++d) {
+                            dst[d] = 0.25f * (h_x4[d] + h_x4[kHidden + d] +
+                                              h_x4[2 * kHidden + d] + h_x4[3 * kHidden + d]);
+                        }
+                    } else {
+                        std::memcpy(dst, h_x4.data(), sizeof(float) * kStreamHidden);
+                    }
+                }
+            };
+        }
+
+        std::size_t cursor = 0;
+        try {
+            for (const auto& s : seqs) {
+                auto ids = s.at("ids").get<std::vector<int32_t>>();
+                auto pos = s.at("positions").get<std::vector<int32_t>>();
+                cur_pos.clear();
+                for (int32_t p : pos) {
+                    if (p < 0) p += int32_t(ids.size());
+                    cur_pos.emplace_back(p, cursor++);
+                }
+                if (ids.empty() || cur_pos.empty()) continue;
+                rt_.reset_sequence();
+                rt_.prefill(ids, (hook_mode >= 5) ? &hooks : nullptr);
+            }
+        } catch (...) {
+            rt_.forward().set_proj_in_hook({});
+            rt_.forward().set_gr_read_hook({});
+            throw;
+        }
+        rt_.forward().set_proj_in_hook({});
+        rt_.forward().set_gr_read_hook({});
+
+        write_bin(out_rows, out);
+        return {{"ok", true}, {"rows", total_rows}, {"layers", layers.size()}, {"K", K},
+                {"seconds", elapsed_sec(t0)}};
+    }
+
+    struct WeightTargetSpec {
+        bool is_fp8 = true;
+        qwengine::model::Fp8Weight fp8{};
+        qwengine::model::Bf16Weight bf16{};
+        int32_t n = 0;
+        int32_t k = 0;
+        std::vector<std::string> safetensor_keys;
+    };
+
+    WeightTargetSpec resolve_weight_target(int32_t layer, const std::string& target) {
+        using namespace qwengine::dims;
+        if (layer < 0 || layer >= kLayers) throw std::invalid_argument("invalid layer");
+        const auto& L = rt_.weights().layer(layer);
+        const std::string pfx = "model.language_model.layers." + std::to_string(layer) + ".";
+        WeightTargetSpec sp;
+        if (target == "attn_out") {
+            sp.is_fp8 = true;
+            sp.fp8    = L.qsa ? L.attn.o : L.gdn.out;
+            sp.n      = sp.fp8.n;
+            sp.k      = sp.fp8.k;
+            sp.safetensor_keys = {pfx + (L.qsa ? "self_attn.o_proj.weight"
+                                               : "linear_attn.out_proj.weight")};
+        } else if (target == "shared_down") {
+            sp.is_fp8 = true;
+            sp.fp8    = L.moe.shared_down;
+            sp.n      = sp.fp8.n;
+            sp.k      = sp.fp8.k;
+            sp.safetensor_keys = {pfx + "mlp.shared_expert.down_proj.weight"};
+        } else if (target == "shared_gate_up") {
+            sp.is_fp8 = true;
+            sp.fp8    = L.moe.shared_gate_up;
+            sp.n      = sp.fp8.n;
+            sp.k      = sp.fp8.k;
+            sp.safetensor_keys = {pfx + "mlp.shared_expert.gate_proj.weight",
+                                  pfx + "mlp.shared_expert.up_proj.weight"};
+        } else if (target == "router") {
+            sp.is_fp8 = false;
+            sp.bf16   = L.moe.router;
+            sp.n      = sp.bf16.n;
+            sp.k      = sp.bf16.k;
+            sp.safetensor_keys = {pfx + "mlp.gate.weight", pfx + "mlp.shared_expert_gate.weight"};
+        } else {
+            throw std::invalid_argument("unknown weight target: " + target);
+        }
+        return sp;
+    }
+
+    const std::vector<uint16_t>& get_orig_bf16(int32_t layer, const std::string& target,
+                                               const WeightTargetSpec& sp) {
+        const std::string key = std::to_string(layer) + ":" + target;
+        auto it = orig_bf16_cache_.find(key);
+        if (it != orig_bf16_cache_.end()) return it->second;
+        if (!st_model_) {
+            st_model_ = std::make_unique<qwengine::SafetensorsModel>(model_dir_);
+        }
+        const std::size_t elems = std::size_t(sp.n) * std::size_t(sp.k);
+        std::vector<uint16_t> buf(elems);
+        std::size_t done = 0;
+        for (const auto& tname : sp.safetensor_keys) {
+            const auto ref = st_model_->at(tname);
+            if (ref->dtype != "BF16") {
+                throw std::runtime_error("expected BF16 tensor for " + tname);
+            }
+            const std::size_t cnt = std::size_t(ref->numel());
+            if (done + cnt > elems) throw std::runtime_error("size overflow reading " + tname);
+            ref.file->read(*ref.tensor, buf.data() + done);
+            done += cnt;
+        }
+        if (done != elems) throw std::runtime_error("element count mismatch for " + key);
+        return orig_bf16_cache_.emplace(key, std::move(buf)).first->second;
+    }
+
+    void upload_weight_bf16(const WeightTargetSpec& sp, const __nv_bfloat16* d_bf16) {
+        if (sp.is_fp8) {
+            rt_.mutable_weights().update_fp8_weight(sp.fp8, d_bf16, rt_.stream());
+        } else {
+            rt_.mutable_weights().update_bf16_weight(sp.bf16, d_bf16, rt_.stream());
+        }
+    }
+
+    json cmd_reset_weights() {
+        const auto t0 = Clock::now();
+        cudaStream_t s = rt_.stream();
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        std::size_t count = 0;
+        for (const auto& key : dirty_weights_) {
+            const auto colon = key.find(':');
+            const int32_t layer = std::stoi(key.substr(0, colon));
+            const std::string target = key.substr(colon + 1);
+            const auto sp = resolve_weight_target(layer, target);
+            const auto& orig = orig_bf16_cache_.at(key);
+            const std::size_t bytes = orig.size() * sizeof(uint16_t);
+            if (d_patch_bf16_.bytes < bytes) d_patch_bf16_ = qwengine::DeviceBuffer(bytes);
+            CUDA_CHECK(cudaMemcpyAsync(d_patch_bf16_.p, orig.data(), bytes, cudaMemcpyHostToDevice, s));
+            upload_weight_bf16(sp, static_cast<const __nv_bfloat16*>(d_patch_bf16_.p));
+            ++count;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        dirty_weights_.clear();
+        return {{"ok", true}, {"restored", count}, {"seconds", elapsed_sec(t0)}};
+    }
+
+    json cmd_patch_weights(const json& req) {
+        const auto t0 = Clock::now();
+        if (req.value("reset_first", false)) cmd_reset_weights();
+        cudaStream_t s = rt_.stream();
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        const auto& edits = req.at("edits");
+        std::size_t applied = 0;
+        for (const auto& e : edits) {
+            const int32_t layer      = e.at("layer").get<int32_t>();
+            const std::string target = e.at("target").get<std::string>();
+            const std::string mode   = e.value("mode", "lowrank");
+            const std::string key    = std::to_string(layer) + ":" + target;
+            const auto sp            = resolve_weight_target(layer, target);
+            const std::size_t elems  = std::size_t(sp.n) * std::size_t(sp.k);
+            const std::size_t bytes  = elems * sizeof(uint16_t);
+
+            if (d_patch_bf16_.bytes < bytes) d_patch_bf16_ = qwengine::DeviceBuffer(bytes);
+
+            if (mode == "reset") {
+                const auto& orig = get_orig_bf16(layer, target, sp);
+                CUDA_CHECK(cudaMemcpyAsync(d_patch_bf16_.p, orig.data(), bytes,
+                                           cudaMemcpyHostToDevice, s));
+                upload_weight_bf16(sp, static_cast<const __nv_bfloat16*>(d_patch_bf16_.p));
+                dirty_weights_.erase(key);
+            } else if (mode == "bf16_file") {
+                const auto w = read_bin<uint16_t>(e.at("file").get<std::string>(), elems);
+                (void)get_orig_bf16(layer, target, sp);
+                CUDA_CHECK(cudaMemcpyAsync(d_patch_bf16_.p, w.data(), bytes,
+                                           cudaMemcpyHostToDevice, s));
+                upload_weight_bf16(sp, static_cast<const __nv_bfloat16*>(d_patch_bf16_.p));
+                dirty_weights_.insert(key);
+            } else if (mode == "lowrank") {
+                const int32_t R     = e.value("rank", 1);
+                const float scale   = e.value("scale", 1.0f);
+                const auto U = read_bin<float>(e.at("U_file").get<std::string>(), std::size_t(sp.n) * std::size_t(R));
+                const auto V = read_bin<float>(e.at("V_file").get<std::string>(), std::size_t(sp.k) * std::size_t(R));
+                const auto& orig = get_orig_bf16(layer, target, sp);
+
+                if (d_patch_orig_.bytes < bytes) d_patch_orig_ = qwengine::DeviceBuffer(bytes);
+                if (d_patch_delta_.bytes < elems * sizeof(float)) {
+                    d_patch_delta_ = qwengine::DeviceBuffer(elems * sizeof(float));
+                }
+                const std::size_t u_bytes = U.size() * sizeof(float);
+                const std::size_t v_bytes = V.size() * sizeof(float);
+                if (d_patch_U_.bytes < u_bytes) d_patch_U_ = qwengine::DeviceBuffer(u_bytes);
+                if (d_patch_V_.bytes < v_bytes) d_patch_V_ = qwengine::DeviceBuffer(v_bytes);
+
+                CUDA_CHECK(cudaMemcpyAsync(d_patch_orig_.p, orig.data(), bytes, cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_patch_U_.p, U.data(), u_bytes, cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_patch_V_.p, V.data(), v_bytes, cudaMemcpyHostToDevice, s));
+
+                // Row-major delta[N, K] = U[N, R] @ V[K, R]^T  <=>  col-major delta_cm[K, N] = V_cm^T @ U_cm
+                const float one = 1.0f, zero = 0.0f;
+                cublas_check(cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, sp.k, sp.n, R, &one,
+                                         static_cast<const float*>(d_patch_V_.p), R,
+                                         static_cast<const float*>(d_patch_U_.p), R, &zero,
+                                         static_cast<float*>(d_patch_delta_.p), sp.k),
+                             "patch_weights sgemm");
+                qwengine::ablate::bf16_sub_f32_to_bf16(
+                    static_cast<const __nv_bfloat16*>(d_patch_orig_.p),
+                    static_cast<const float*>(d_patch_delta_.p), scale,
+                    static_cast<__nv_bfloat16*>(d_patch_bf16_.p), elems, s);
+                upload_weight_bf16(sp, static_cast<const __nv_bfloat16*>(d_patch_bf16_.p));
+                dirty_weights_.insert(key);
+            } else {
+                throw std::invalid_argument("unknown patch mode: " + mode);
+            }
+            ++applied;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        return {{"ok", true}, {"applied", applied}, {"dirty", dirty_weights_.size()},
+                {"seconds", elapsed_sec(t0)}};
+    }
+
+    json cmd_score_prompt_logits(const json& req) {
+        using namespace qwengine::dims;
+        const auto t0       = Clock::now();
+        const auto& prompts = req.at("prompts_ids");
+        const auto tok_ids  = req.at("token_ids").get<std::vector<int32_t>>();
+        const int32_t K     = int32_t(tok_ids.size());
+        if (K <= 0 || K > kMaxK) throw std::invalid_argument("token_ids size must be in [1, 256]");
+
+        CUDA_CHECK(cudaMemcpyAsync(d_topk_ids_.p, tok_ids.data(), sizeof(int32_t) * std::size_t(K),
+                                   cudaMemcpyHostToDevice, rt_.stream()));
+        std::vector<float> h_lp(static_cast<std::size_t>(K));
+        int32_t h_arg = 0;
+
+        json out_lp   = json::array();
+        json out_top1 = json::array();
+        for (const auto& pids : prompts) {
+            auto ids = pids.get<std::vector<int32_t>>();
+            const int32_t last_pos = int32_t(ids.size()) - 1;
+            bool got = false;
+            qwengine::model::PrefillHooks hooks;
+            hooks.on_logits = [&](int32_t pos0, int32_t rows, const float* logits) {
+                if (last_pos < pos0 || last_pos >= pos0 + rows) return;
+                const float* src = logits + std::size_t(last_pos - pos0) * std::size_t(kVocab);
+                qwengine::model::step_log_softmax_gather(
+                    src, 1, kVocab, static_cast<const int32_t*>(d_topk_ids_.p), K,
+                    static_cast<float*>(d_topk_vals_.p), static_cast<int32_t*>(d_argmax_.p),
+                    rt_.stream());
+                CUDA_CHECK(cudaMemcpyAsync(h_lp.data(), d_topk_vals_.p, sizeof(float) * std::size_t(K),
+                                           cudaMemcpyDeviceToHost, rt_.stream()));
+                CUDA_CHECK(cudaMemcpyAsync(&h_arg, d_argmax_.p, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, rt_.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+                got = true;
+            };
+            rt_.reset_sequence();
+            rt_.prefill(ids, &hooks);
+            if (!got) throw std::runtime_error("score_prompt_logits: missed last_pos");
+            out_lp.push_back(h_lp);
+            out_top1.push_back(h_arg);
+        }
+        return {{"ok", true}, {"logprobs", std::move(out_lp)}, {"top1_ids", std::move(out_top1)},
+                {"seconds", elapsed_sec(t0)}};
+    }
+
+    std::filesystem::path model_dir_;
     qwengine::text::Frontend frontend_;
     qwengine::model::ModelRuntime rt_;
     qwengine::model::StepRunner runner_;
+    cublasHandle_t cublas_ = nullptr;
+    std::unique_ptr<qwengine::SafetensorsModel> st_model_;
+    std::unordered_map<std::string, std::vector<uint16_t>> orig_bf16_cache_;
+    std::unordered_set<std::string> dirty_weights_;
+    qwengine::DeviceBuffer d_patch_orig_;
+    qwengine::DeviceBuffer d_patch_bf16_;
+    qwengine::DeviceBuffer d_patch_delta_;
+    qwengine::DeviceBuffer d_patch_U_;
+    qwengine::DeviceBuffer d_patch_V_;
     qwengine::DeviceBuffer d_dir_attn_;
     qwengine::DeviceBuffer d_dir_mlp_;
     qwengine::DeviceBuffer d_w_attn_;

@@ -342,13 +342,19 @@ ResolvedSamplingParameters Frontend::resolve_sampling(const SamplingOverrides& o
                                                       std::uint64_t default_seed) const {
     const SamplingPreset& preset =
         impl_->sampling.for_mode(thinking ? SamplingMode::Thinking : SamplingMode::NonThinking);
+    const float temperature    = overrides.temperature.value_or(preset.temperature);
+    // An explicit temperature=0 requests exact greedy decoding; do not silently inherit nonzero
+    // sampling penalties from the non-thinking preset unless the caller explicitly asked for them.
+    const bool explicit_greedy = overrides.temperature.has_value() && !(temperature > 0.0F);
     ResolvedSamplingParameters resolved{
-        .temperature       = overrides.temperature.value_or(preset.temperature),
+        .temperature       = temperature,
         .top_k             = overrides.top_k.value_or(preset.top_k),
         .top_p             = overrides.top_p.value_or(preset.top_p),
         .min_p             = overrides.min_p.value_or(preset.min_p),
-        .presence_penalty  = overrides.presence_penalty.value_or(preset.presence_penalty),
-        .frequency_penalty = overrides.frequency_penalty.value_or(preset.frequency_penalty),
+        .presence_penalty  = overrides.presence_penalty.value_or(
+            explicit_greedy ? 0.0F : preset.presence_penalty),
+        .frequency_penalty = overrides.frequency_penalty.value_or(
+            explicit_greedy ? 0.0F : preset.frequency_penalty),
         .seed              = overrides.seed.value_or(default_seed),
     };
     // The sampling kernels have an exact top-20 candidate domain; zero means "the cap".

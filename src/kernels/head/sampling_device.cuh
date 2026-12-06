@@ -9,33 +9,64 @@
 #include "kernels/head/head.h"
 #include "kernels/head/sampling_workspace.h"
 
-#include <cub/block/block_merge_sort.cuh>
-#include <cub/warp/warp_merge_sort.cuh>
-
 #include <climits>
 #include <cstdint>
 #include <math_constants.h>
 
 namespace qwengine::kernels {
 
-using SamplingPartialSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerBlock, kSamplerItemsPerThread>;
-using SamplingGroupSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
-inline constexpr int kSamplingTileWarps = kSamplerBlock / 32;
-
-using SamplingTileWarpSort = cub::WarpMergeSort<unsigned long long, kSamplerItemsPerThread>;
-
-struct SamplingTileTopKStorage {
-    typename SamplingTileWarpSort::TempStorage warp[kSamplingTileWarps];
-    unsigned long long candidates[kSamplingTileWarps * kSamplerCandidateCap];
-};
-
-struct SamplingKeyGreater {
-    __device__ __forceinline__ bool operator()(unsigned long long a, unsigned long long b) const {
-        return a > b;
+// Fast exact descending 32-lane bitonic warp sort and top-20 merge (zero CUB overhead).
+__device__ __forceinline__ unsigned long long sampling_warp_sort32_desc(unsigned long long v,
+                                                                        int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool asc = ((lane & size) != 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, stride);
+            const bool lo_lane         = ((lane & stride) == 0);
+            const bool take_max        = (lo_lane != asc);
+            v                          = take_max ? (v > o ? v : o) : (v < o ? v : o);
+        }
     }
-};
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long
+sampling_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key, int cap,
+                                 int lane) {
+    const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
+    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
+    if (mask == 0u) return top20;
+    if (mask & 0x00000FFFu) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0x00FFF000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 8) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0xFF000000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20 && lane < 28) ? (lane + 4) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? s : 0ull), lane);
+    }
+    return top20;
+}
+
+__device__ __forceinline__ unsigned long long sampling_warp_merge_top20(unsigned long long top20,
+                                                                        unsigned long long cand20,
+                                                                        int lane) {
+    const unsigned long long lo12 =
+        __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
+    top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : lo12, lane);
+    const unsigned long long hi8 =
+        __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
+    top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
+    return top20;
+}
 
 __device__ inline unsigned long long sampling_block_max_key(unsigned long long key,
                                                             unsigned long long* warp_keys) {
@@ -145,47 +176,6 @@ __device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg,
 __device__ __forceinline__ int sampling_partial_offset(const SamplingWorkspace& workspace, int col,
                                                        int partial, int j) {
     return ((col * workspace.partial_stride + partial) * kSamplerCandidateCap) + j;
-}
-
-// Sorts each warp's keys, then merges the eight warp-sorted lists into the tile's top `cap`
-// keys at partial slot `partial` of column `col`.
-__device__ inline void sampling_store_tile_topk(unsigned long long (&keys)[kSamplerItemsPerThread],
-                                                int cap, SamplingWorkspace workspace, int col,
-                                                int partial, SamplingTileTopKStorage& storage) {
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    SamplingTileWarpSort(storage.warp[warp]).Sort(keys, SamplingKeyGreater{});
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int rank = lane * kSamplerItemsPerThread + item;
-        if (rank < kSamplerCandidateCap) {
-            storage.candidates[warp * kSamplerCandidateCap + rank] = keys[item];
-        }
-    }
-    __syncthreads();
-
-    if (warp != 0) { return; }
-    if (lane < kSamplingTileWarps) {
-        constexpr unsigned int kMergeMask = (1u << kSamplingTileWarps) - 1u;
-        int position                      = 0;
-        for (int rank = 0; rank < cap; ++rank) {
-            const unsigned long long key =
-                storage.candidates[lane * kSamplerCandidateCap + position];
-            const unsigned int high     = static_cast<unsigned int>(key >> 32);
-            const unsigned int max_high = __reduce_max_sync(kMergeMask, high);
-            const unsigned int low      = high == max_high ? static_cast<unsigned int>(key) : 0u;
-            const unsigned int max_low  = __reduce_max_sync(kMergeMask, low);
-            const unsigned int winners =
-                __ballot_sync(kMergeMask, high == max_high && low == max_low);
-            const int source = __ffs(static_cast<int>(winners)) - 1;
-            if (lane == 0) {
-                const int off = sampling_partial_offset(workspace, col, partial, rank);
-                workspace.partial_keys[off] =
-                    (static_cast<unsigned long long>(max_high) << 32) | max_low;
-            }
-            if (lane == source) { ++position; }
-        }
-    }
 }
 
 __device__ __forceinline__ int sampling_dist_offset(int col, int j) {

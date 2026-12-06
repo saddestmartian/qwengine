@@ -25,6 +25,8 @@ struct alignas(16) StepInDev {
   int32_t length;                     // committed length (RNG position base)
   uint32_t seq;                       // exchange sequence number
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
+  int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
+  int32_t pad[2];                     // keep sizeof(StepInDev) a multiple of 16 bytes
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.

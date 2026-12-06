@@ -106,6 +106,25 @@ void test_qwen4_frontend_if_present() {
     require(reasoning == "Let me check.", "reasoning channel mismatch");
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
     require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
+
+    // 4. Explicit temperature=0 clears default non-thinking presence_penalty unless explicitly set.
+    {
+        SamplingOverrides ov_def{};
+        auto r_def = fe.resolve_sampling(ov_def, /*thinking=*/false, 1);
+        require(r_def.temperature == 0.7F && r_def.presence_penalty == 1.5F,
+                "default non-thinking preset mismatch");
+        SamplingOverrides ov_g{};
+        ov_g.temperature = 0.0F;
+        auto r_g = fe.resolve_sampling(ov_g, /*thinking=*/false, 1);
+        require(r_g.temperature == 0.0F && r_g.presence_penalty == 0.0F,
+                "explicit temperature=0 should not inherit default presence_penalty");
+        SamplingOverrides ov_gp{};
+        ov_gp.temperature      = 0.0F;
+        ov_gp.presence_penalty = 1.5F;
+        auto r_gp = fe.resolve_sampling(ov_gp, /*thinking=*/false, 1);
+        require(r_gp.temperature == 0.0F && r_gp.presence_penalty == 1.5F,
+                "explicit presence_penalty with temperature=0 must be respected");
+    }
     std::cout << "  qwen4 frontend + reasoning + tool-call parsing ok\n";
 }
 
