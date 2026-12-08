@@ -26,7 +26,7 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k}; }
+k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k, w.is_int8}; }
 k::Bf16Weight bf16(const Bf16Weight& w) { return {w.data, w.n, w.k}; }
 
 }  // namespace
@@ -118,7 +118,7 @@ void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
     const int32_t max_fused = current_device_supports_cluster() ? k::kGrNormDownMaxTokens : 2;
     if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= max_fused) {
         k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
-                        inject ? ws.inj : nullptr, ws.r, s);
+                        inject ? ws.inj : nullptr, ws.r, s, down.is_int8);
         return;
     }
     k::gr_norm(X, T, hc_norm, inject, ws.Xn, inject ? ws.inj : nullptr, s);

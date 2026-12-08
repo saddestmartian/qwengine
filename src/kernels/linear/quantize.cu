@@ -193,6 +193,43 @@ __global__ void quantize_fp8_block128_nvfp4_experts_kernel(
 
 } // namespace
 
+namespace {
+__global__ void quantize_int8_row_kernel(const __nv_bfloat16* __restrict__ src, std::int32_t n,
+                                         std::int32_t k, std::uint8_t* __restrict__ codes,
+                                         __nv_bfloat16* __restrict__ scales) {
+    const int row  = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (row >= n) return;
+    const __nv_bfloat16* in = src + static_cast<std::int64_t>(row) * k;
+    float amax = 0.0f;
+    for (int c = lane; c < k; c += 32) {
+        amax = fmaxf(amax, fabsf(__bfloat162float(in[c])));
+    }
+    amax = warp_max(amax);
+    const __nv_bfloat16 scale_bf16 = __float2bfloat16_rn(amax > 0.0f ? amax / 127.0f : 1.0f);
+    float scale_f = __bfloat162float(scale_bf16);
+    if (scale_f == 0.0f) scale_f = 1.0e-30f;
+    const float inv_scale = 1.0f / scale_f;
+    if (lane == 0) scales[row] = amax > 0.0f ? scale_bf16 : __float2bfloat16_rn(0.0f);
+
+    std::uint8_t* out = codes + static_cast<std::int64_t>(row) * k;
+    for (int c = lane; c < k; c += 32) {
+        int q = __float2int_rn(__bfloat162float(in[c]) * inv_scale);
+        q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        out[c] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+    }
+}
+}  // namespace
+
+void quantize_bf16_to_int8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                               std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream) {
+    if (n <= 0 || k <= 0) throw std::invalid_argument("quantize_bf16_to_int8_row: bad shape");
+    constexpr int kWarps = 8;
+    const int blocks = (n + kWarps - 1) / kWarps;
+    quantize_int8_row_kernel<<<blocks, kWarps * 32, 0, stream>>>(src, n, k, codes, scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void quantize_bf16_to_fp8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                               std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream) {
     if (n <= 0 || k <= 0) throw std::invalid_argument("quantize_bf16_to_fp8_row: invalid shape");

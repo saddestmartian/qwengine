@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -121,6 +122,36 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     }
     detail::require_epilogue_pointers(epilogue);
 
+    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
+    if (weight.is_int8) {
+        if (shape.a16_int8 == nullptr) {
+            throw std::invalid_argument("linear_fp8: shape has no INT8 path");
+        }
+        static const std::int32_t int8_min_override = [] {
+            const char* v = std::getenv("QWENGINE_INT8_A8_MIN_T");
+            return v ? std::atoi(v) : -1;
+        }();
+        const std::int32_t eff_min =
+            int8_min_override > 0 ? int8_min_override : shape.int8_a8_min_tokens;
+        bool use_a8 = false;
+        switch (path) {
+        case Fp8LinearPath::Auto: use_a8 = shape.a8_int8 != nullptr && tokens >= eff_min; break;
+        case Fp8LinearPath::A16: use_a8 = false; break;
+        case Fp8LinearPath::A8:
+            if (shape.a8_int8 == nullptr)
+                throw std::invalid_argument("linear_fp8: shape has no INT8 A8 path");
+            use_a8 = true;
+            break;
+        }
+        if (use_a8) {
+            call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
+            shape.a8_int8(call);
+        } else {
+            shape.a16_int8(call);
+        }
+        return;
+    }
+
     const bool hw_a8 = fp8_a8_available();
     bool use_a8 = false;
     switch (path) {
@@ -137,8 +168,6 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
         use_a8 = true;
         break;
     }
-
-    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
     if (use_a8) {
         call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
         shape.a8(call);

@@ -102,7 +102,7 @@ __device__ __forceinline__ auto simt_lane_preload(const Output& output, const Ro
 // `columns` (<= ActiveTokens) and padded columns re-read the last live column without storing.
 template <class Geometry, int ActiveTokens, class Schedule, class Output,
           class RowPolicy = Fp8GemvIdentityRows, bool PairRows = false,
-          bool RuntimeColumns = false>
+          bool RuntimeColumns = false, bool Int8 = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, Output output, RowPolicy row_policy = {},
@@ -222,7 +222,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
                     for (int local_row = 0; local_row < kRows; ++local_row) {
                         const std::uint32_t word = row_codes[local_row].words[pair >> 1];
-                        weights[local_row]       = decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
+                        weights[local_row] =
+                            Int8 ? decode_s8x2(static_cast<std::uint16_t>(word >> ((pair & 1) * 16)))
+                                 : decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
                     }
 #pragma unroll
                     for (int local_token = 0; local_token < kTile; ++local_token) {
@@ -274,7 +276,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
                 for (int local_row = 0; local_row < kRows; ++local_row) {
                     const std::uint32_t word = row_codes[local_row].words[pair >> 1];
-                    weights[local_row]       = decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
+                    weights[local_row] =
+                        Int8 ? decode_s8x2(static_cast<std::uint16_t>(word >> ((pair & 1) * 16)))
+                             : decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
                 }
 #pragma unroll
                 for (int local_token = 0; local_token < kTile; ++local_token) {
