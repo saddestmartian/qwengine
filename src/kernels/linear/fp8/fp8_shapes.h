@@ -33,6 +33,8 @@ struct Fp8ShapeEntry {
     Fp8LaunchFn a16_int8      = nullptr;  // any T >= 1 (INT8 weights + BF16 A16)
     Fp8LaunchFn a8_int8       = nullptr;  // any T >= 1 (INT8 weights + block-64 INT8 A8)
     std::int32_t int8_a8_min_tokens = std::numeric_limits<std::int32_t>::max();
+    Fp8LaunchFn a16_int8_h64  = nullptr;  // T <= 8 (in-register H64 INT8 decode, 0 extra launches)
+    Fp8LaunchFn a8_int8_h64   = nullptr;  // any T >= 1 (H64 per-token INT8 A8, pure INT32 mma_s8)
 };
 
 // A16 launches use the decode/verify kernels (GEMV, SIMT, K-split MMA) up to this width and the

@@ -307,10 +307,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 const char* v = std::getenv("QWENGINE_DENSE_INT8");
                 return v == nullptr || std::atoi(v) != 0;
             }();
+            static const bool dense_h64_cfg = [] {
+                const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
             const bool use_int8 = dense_int8_cfg && it.n != kVocab && it.n != 32768 && (it.k % 64) == 0;
+            const bool use_h64  = use_int8 && dense_h64_cfg;
             dst->n       = it.n;
             dst->k       = it.k;
             dst->is_int8 = use_int8;
+            dst->is_h64  = use_h64;
 
             const std::int64_t total_elems = std::int64_t(it.n) * it.k;
             tmp_host.resize(std::size_t(total_elems));
@@ -344,7 +350,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                         d16_base + it.bf16_off + std::size_t(r0) * std::size_t(it.k) * 2, d_stage.p,
                         nb, cudaMemcpyDeviceToDevice, stream));
                 }
-                if (use_int8) {
+                if (use_h64) {
+                    kernels::quantize_bf16_to_int8_h64_row(
+                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
+                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
+                } else if (use_int8) {
                     kernels::quantize_bf16_to_int8_row(
                         static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
                         d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
@@ -738,7 +749,11 @@ void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat1
             std::size_t(target.n) * std::size_t(target.k) * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream));
     }
-    if (target.is_int8) {
+    if (target.is_int8 && target.is_h64) {
+        kernels::quantize_bf16_to_int8_h64_row(d_bf16, target.n, target.k,
+                                               const_cast<std::uint8_t*>(target.codes),
+                                               const_cast<__nv_bfloat16*>(target.scales), stream);
+    } else if (target.is_int8) {
         kernels::quantize_bf16_to_int8_row(d_bf16, target.n, target.k,
                                            const_cast<std::uint8_t*>(target.codes),
                                            const_cast<__nv_bfloat16*>(target.scales), stream);

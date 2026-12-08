@@ -36,4 +36,13 @@ void launch_int8_a8_quantize_block64(const __nv_bfloat16* x, std::int32_t tokens
                                      std::int32_t input_rows, Fp8A8Workspace workspace,
                                      cudaStream_t stream);
 
+// Single-pass in-register H64 + per-token symmetric INT8 quantization: codes [T][K], scales [T].
+void launch_int8_a8_quantize_h64_token(const __nv_bfloat16* x, std::int32_t tokens,
+                                       std::int32_t input_rows, Fp8A8Workspace workspace,
+                                       cudaStream_t stream);
+
+// Out-of-place BF16 H64 rotation (used for rare 9 <= T < 256 ksplit / A16 GEMM tail slices).
+void launch_h64_bf16(const __nv_bfloat16* x, __nv_bfloat16* dst, std::int32_t tokens,
+                     std::int32_t input_rows, cudaStream_t stream);
+
 } // namespace qwengine::kernels::detail

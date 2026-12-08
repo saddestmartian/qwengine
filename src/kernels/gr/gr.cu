@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/hadamard.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
@@ -210,7 +211,7 @@ __device__ __forceinline__ float dot8(const float (&w)[kFuseValues], const uint4
 #if QWENGINE_ENABLE_SM90_FEATURES
 // Cluster rank s = stream s. Warp w / lane l own the eight values at s*2048 + w*256 + l*8 of every
 // row; every lane keeps the FuseRows rows' code packs in registers for all tokens.
-template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk), bool Int8 = false>
+template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk), bool Int8 = false, bool H64 = false>
 __global__ void
 #if !QWENGINE_HAS_PRE_SM90
 __cluster_dims__(4, 1, 1)
@@ -371,7 +372,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
         for (int j = 0; j < FuseRows; ++j) {
             float w[kFuseValues];
-            if constexpr (Int8) decode_s8x8(wq[j], w); else decode_e4m3x8(wq[j], w);
+            if constexpr (Int8) { decode_s8x8(wq[j], w); if constexpr (H64) h64_inplace<8>(w, lane); } else { decode_e4m3x8(wq[j], w); }
             float a[Chunk];
 #pragma unroll
             for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
@@ -441,7 +442,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
         for (int j = 0; j < FuseRows; ++j) {
             float w[kFuseValues];
-            if constexpr (Int8) decode_s8x8(wq[j], w); else decode_e4m3x8(wq[j], w);
+            if constexpr (Int8) { decode_s8x8(wq[j], w); if constexpr (H64) h64_inplace<8>(w, lane); } else { decode_e4m3x8(wq[j], w); }
             float a[Chunk];
 #pragma unroll
             for (int u = 0; u < Chunk; ++u) a[u] = dot8_f32(w, xv[u]);
@@ -547,7 +548,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 #pragma unroll
             for (int j = 0; j < FuseRows; ++j) {
                 float w[kFuseValues];
-                if constexpr (Int8) decode_s8x8(wq[j], w); else decode_e4m3x8(wq[j], w);
+                if constexpr (Int8) { decode_s8x8(wq[j], w); if constexpr (H64) h64_inplace<8>(w, lane); } else { decode_e4m3x8(wq[j], w); }
                 float a[Chunk];
 #pragma unroll
                 for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
@@ -619,7 +620,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
 // clusters or distributed shared memory. Each CTA owns CtaRows output rows and loops across all 4
 // streams in chunks of up to CtaChunk tokens; CTA 0 also writes Xn and reduces inj.
 // Specializing CtaChunk=1 for T=1 cuts register pressure >2x (zero stack spills, higher occupancy).
-template <bool Inject, int CtaRows, int CtaChunk, bool Int8 = false>
+template <bool Inject, int CtaRows, int CtaChunk, bool Int8 = false, bool H64 = false>
 __global__ void __launch_bounds__(kFuseThreads)
 gr_norm_down_cta_kernel(const float* __restrict__ x, int tokens, const float* __restrict__ hc_norm,
                         const __nv_bfloat16* __restrict__ inject,
@@ -730,6 +731,7 @@ gr_norm_down_cta_kernel(const float* __restrict__ x, int tokens, const float* __
                 float w[kFuseValues];
                 if constexpr (Int8) {
                     decode_s8x8(wq, w);
+                    if constexpr (H64) h64_inplace<8>(w, lane);
                 } else {
                     decode_e4m3x8(wq, w);
                 }
@@ -849,16 +851,16 @@ void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
 namespace {
 #if QWENGINE_ENABLE_SM90_FEATURES
 template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk < kFuseChunk),
-          bool Int8 = false>
+          bool Int8 = false, bool H64 = false>
 void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                       const __nv_bfloat16* inject, const std::uint8_t* codes,
                       const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r,
                       cudaStream_t stream) {
     constexpr int kClusters = kDownRows / FuseRows;
 #if !QWENGINE_HAS_PRE_SM90
-    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, Int8>, dim3(kClusters * 4),
-                          dim3(kFuseThreads), 0, stream, X, int(tokens), hc_norm, inject, codes,
-                          scales, Xn, inj, r));
+    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, Int8, H64>,
+                          dim3(kClusters * 4), dim3(kFuseThreads), 0, stream, X, int(tokens),
+                          hc_norm, inject, codes, scales, Xn, inj, r));
 #else
     cudaLaunchConfig_t cfg{};
     cfg.gridDim          = dim3(kClusters * 4);
@@ -872,92 +874,93 @@ void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
     attrs[1].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs    = attrs;
     cfg.numAttrs = 2;
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, Int8>, X,
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, Int8, H64>, X,
                                   int(tokens), hc_norm, inject, codes, scales, Xn, inj, r));
 #endif
 }
 
-template <bool Inject, bool Int8>
+template <bool Inject, bool Int8, bool H64>
 void dispatch_norm_down_cluster(const float* X, std::int32_t tokens, const float* hc_norm,
                                 const __nv_bfloat16* inject, const std::uint8_t* codes,
                                 const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
                                 __nv_bfloat16* r, cudaStream_t stream) {
     if (tokens == 1) {
-        launch_norm_down<Inject, 1, 4, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 1, 4, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 2) {
-        launch_norm_down<Inject, 2, 4, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 2, 4, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 3) {
-        launch_norm_down<Inject, 3, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 3, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 4) {
-        launch_norm_down<Inject, 4, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 4, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 5) {
-        launch_norm_down<Inject, 5, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 5, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 6) {
-        launch_norm_down<Inject, 6, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 6, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 7) {
-        launch_norm_down<Inject, 7, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 7, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else if (tokens == 8) {
-        launch_norm_down<Inject, 8, 8, true, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn,
-                                                   inj, r, stream);
+        launch_norm_down<Inject, 8, 8, true, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                        inj, r, stream);
     } else {
-        launch_norm_down<Inject, kFuseChunk, 8, false, Int8>(X, tokens, hc_norm, inject, codes,
-                                                             scales, Xn, inj, r, stream);
+        launch_norm_down<Inject, kFuseChunk, 8, false, Int8, H64>(X, tokens, hc_norm, inject, codes,
+                                                                  scales, Xn, inj, r, stream);
     }
 }
 #endif // QWENGINE_ENABLE_SM90_FEATURES
 
-template <bool Inject, bool Int8>
+template <bool Inject, bool Int8, bool H64>
 void dispatch_norm_down_cta(const float* X, std::int32_t tokens, const float* hc_norm,
                             const __nv_bfloat16* inject, const std::uint8_t* codes,
                             const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
                             __nv_bfloat16* r, cudaStream_t stream) {
     if (tokens == 1) {
         constexpr int kRows = 2;
-        gr_norm_down_cta_kernel<Inject, kRows, 1, Int8><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
+        gr_norm_down_cta_kernel<Inject, kRows, 1, Int8, H64><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
             X, 1, hc_norm, inject, codes, scales, Xn, inj, r);
     } else if (tokens == 2) {
         constexpr int kRows = 2;
-        gr_norm_down_cta_kernel<Inject, kRows, 2, Int8><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
+        gr_norm_down_cta_kernel<Inject, kRows, 2, Int8, H64><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
             X, 2, hc_norm, inject, codes, scales, Xn, inj, r);
     } else if (tokens <= 8) {
         // 128 CTAs saturate all 82 SMs on RTX 3090 and all 128 SMs on RTX 4090 in 1 wave.
         constexpr int kRows = 2;
-        gr_norm_down_cta_kernel<Inject, kRows, 4, Int8><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
+        gr_norm_down_cta_kernel<Inject, kRows, 4, Int8, H64><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
             X, int(tokens), hc_norm, inject, codes, scales, Xn, inj, r);
     } else {
         constexpr int kRows = 4;
-        gr_norm_down_cta_kernel<Inject, kRows, 4, Int8><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
+        gr_norm_down_cta_kernel<Inject, kRows, 4, Int8, H64><<<kDownRows / kRows, kFuseThreads, 0, stream>>>(
             X, int(tokens), hc_norm, inject, codes, scales, Xn, inj, r);
     }
 }
 
-template <bool Inject, bool Int8>
+template <bool Inject, bool Int8, bool H64>
 void dispatch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                         const __nv_bfloat16* inject, const std::uint8_t* codes,
                         const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
                         __nv_bfloat16* r, cudaStream_t stream) {
 #if QWENGINE_ENABLE_SM90_FEATURES
     if (current_device_supports_cluster()) {
-        dispatch_norm_down_cluster<Inject, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
-                                                 stream);
+        dispatch_norm_down_cluster<Inject, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn,
+                                                      inj, r, stream);
         return;
     }
 #endif
-    dispatch_norm_down_cta<Inject, Int8>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r, stream);
+    dispatch_norm_down_cta<Inject, Int8, H64>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
+                                              stream);
 }
 } // namespace
 
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
-                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8) {
+                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8, bool is_h64) {
     if (tokens <= 0 || tokens > kGrNormDownMaxTokens)
         throw std::invalid_argument("gr_norm_down: tokens must be in [1, 16]");
     if (X == nullptr || hc_norm == nullptr || Xn == nullptr || down_codes == nullptr ||
@@ -969,11 +972,13 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
         throw std::invalid_argument("gr_norm_down: pointers must be 16-byte aligned");
     }
     if (inject != nullptr) {
-        if (is_int8) dispatch_norm_down<true, true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r, stream);
-        else dispatch_norm_down<true, false>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r, stream);
+        if (is_int8 && is_h64) dispatch_norm_down<true, true, true>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r, stream);
+        else if (is_int8) dispatch_norm_down<true, true, false>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r, stream);
+        else dispatch_norm_down<true, false, false>(X, tokens, hc_norm, inject, down_codes, down_scales, Xn, inj, r, stream);
     } else {
-        if (is_int8) dispatch_norm_down<false, true>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn, nullptr, r, stream);
-        else dispatch_norm_down<false, false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn, nullptr, r, stream);
+        if (is_int8 && is_h64) dispatch_norm_down<false, true, true>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn, nullptr, r, stream);
+        else if (is_int8) dispatch_norm_down<false, true, false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn, nullptr, r, stream);
+        else dispatch_norm_down<false, false, false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn, nullptr, r, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

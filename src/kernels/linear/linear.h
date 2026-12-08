@@ -60,6 +60,7 @@ struct Fp8RowWeight {
     std::int32_t n                = 0;
     std::int32_t k                = 0;
     bool is_int8                  = false;
+    bool is_h64                   = false;
 };
 
 struct Bf16Weight {
@@ -178,6 +179,9 @@ void quantize_bf16_to_fp8_row(const __nv_bfloat16* src, std::int32_t n, std::int
 
 void quantize_bf16_to_int8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);
+
+void quantize_bf16_to_int8_h64_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                   std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);
 
 void quantize_bf16_to_nvfp4_experts(const __nv_bfloat16* src, std::int32_t experts, std::int32_t n,
                                     std::int32_t k, bool interleave_gate_up, std::uint8_t* codes,

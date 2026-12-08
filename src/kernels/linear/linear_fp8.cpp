@@ -10,6 +10,7 @@
 #define QWENGINE_ENABLE_FP8_MMA 1
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -142,6 +143,44 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
                 throw std::invalid_argument("linear_fp8: shape has no INT8 A8 path");
             use_a8 = true;
             break;
+        }
+        if (weight.is_h64) {
+            if (use_a8) {
+                if (shape.a8_int8_h64 == nullptr)
+                    throw std::invalid_argument("linear_fp8: shape has no INT8 H64 A8 path");
+                call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
+                shape.a8_int8_h64(call);
+            } else if (shape.a16_int8_h64 != nullptr && tokens <= [] {
+                           static const int max_t = [] {
+                               const char* v = std::getenv("QWENGINE_H64_INREG_MAX_T");
+                               return v ? std::atoi(v) : 2;
+                           }();
+                           return max_t;
+                       }()) {
+                shape.a16_int8_h64(call);
+            } else {
+                // Rare 9 <= T < 256 (or forced A16 at large T): rotate x into scratch in chunks, then run a16_int8.
+                const std::size_t row_bytes = static_cast<std::size_t>(weight.k) * sizeof(__nv_bfloat16);
+                const std::int32_t max_chunk =
+                    workspace != nullptr ? static_cast<std::int32_t>(workspace_bytes / row_bytes) : 0;
+                if (max_chunk <= 0) {
+                    throw std::invalid_argument("linear_fp8: H64 A16 workspace too small");
+                }
+                auto* x_rot = static_cast<__nv_bfloat16*>(workspace);
+                for (std::int32_t off = 0; off < tokens; off += max_chunk) {
+                    const std::int32_t cnt = std::min(max_chunk, tokens - off);
+                    const LinearEpilogueParams sub_ep =
+                        detail::offset_epilogue_tokens(epilogue, off, weight.n);
+                    detail::launch_h64_bf16(x + static_cast<std::int64_t>(off) * weight.k, x_rot,
+                                            cnt, weight.k, stream);
+                    detail::Fp8Call sub = call;
+                    sub.x        = x_rot;
+                    sub.tokens   = cnt;
+                    sub.epilogue = &sub_ep;
+                    shape.a16_int8(sub);
+                }
+            }
+            return;
         }
         if (use_a8) {
             call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
