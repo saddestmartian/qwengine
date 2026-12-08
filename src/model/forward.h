@@ -110,7 +110,7 @@ public:
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
-    void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s);
+    void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s, bool join_aux_before_moe = false);
     void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
 
     // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
@@ -131,7 +131,7 @@ public:
     // decode/verify: positions *pos0_dev + t, rows t < *valid_count_dev only).
     void dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
                                   const int32_t* valid_count_dev, int32_t pos0_host,
-                                  cudaStream_t s);
+                                  cudaStream_t s, bool skip_swa = false);
     // DMTP draft from the MTP head hidden `h_mtp` BF16 [2048]: T1 (drafts_out[0], dists_out[0]),
     // the 8-row block [anchor, T1, mask..] at frontier *pos0_dev (+ *add_count_dev), then the
     // selector walk over block rows 1..6 (drafts_out[1..6], dists_out[1..6]).
@@ -143,6 +143,8 @@ public:
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);
     void join_background(cudaStream_t s);
+    cudaStream_t fork_aux_stream(cudaStream_t s);
+    void join_aux_stream(cudaStream_t s);
 
     [[nodiscard]] const ForwardContext& context() const noexcept { return ctx_; }
 
@@ -166,7 +168,6 @@ private:
                           cudaStream_t s);
 
     cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
-    cudaStream_t fork_aux_stream(cudaStream_t s);
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;

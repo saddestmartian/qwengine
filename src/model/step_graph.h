@@ -68,7 +68,7 @@ class StepRunner {
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
   void enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0_dev,
-                    const int32_t* add_count_dev, cudaStream_t s);
+                    const int32_t* add_count_dev, cudaStream_t s, bool mat_aux = false);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
   void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,

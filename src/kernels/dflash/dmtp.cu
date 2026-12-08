@@ -494,6 +494,12 @@ constexpr int kChunk        = 16;
 constexpr int kSmemStride   = kDmtpHeadDim + 8;  // halves per row: conflict-free ldmatrix
 constexpr float kScaleLog2e = 0.0625f * 1.4426950408889634f;
 constexpr float kLn2        = 0.6931471805599453f;
+
+__device__ __forceinline__ float dmtp_exp2_approx(float x) {
+    float y;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 static_assert(2 * 2 * kChunk <= kMmaRows, "two K/V stages fit in the Q staging rows");
 
 __device__ __forceinline__ void dmtp_load_chunk(__nv_bfloat16* sk, __nv_bfloat16* sv,
@@ -753,14 +759,14 @@ __launch_bounds__(kMmaThreads, 2) __global__
             mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
             const float m_new = fmaxf(m_run[r], mx[r]);
             const float m_use = m_new == -INFINITY ? 0.0f : m_new;
-            alpha[r]          = exp2f(m_run[r] - m_use);
+            alpha[r]          = (m_run[r] == -INFINITY) ? 0.0f : dmtp_exp2_approx(m_run[r] - m_use);
             float sum         = 0.0f;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     float& v = s[nt][2 * r + e];
-                    v        = exp2f(v - m_use);
+                    v        = (v == -INFINITY) ? 0.0f : dmtp_exp2_approx(v - m_use);
                     sum += v;
                 }
             }
@@ -832,6 +838,8 @@ __launch_bounds__(kDmtpHeadDim) __global__
                                      const __nv_bfloat16* __restrict__ qkvg,
                                      __nv_bfloat16* __restrict__ attn_out) {
     __shared__ float weight[kDmtpFullSplits];
+    __shared__ int active_splits[kDmtpFullSplits];
+    __shared__ int n_active;
     __shared__ float inv_total;
     const int h = static_cast<int>(blockIdx.x);
     const int j = static_cast<int>(blockIdx.y);
@@ -846,21 +854,39 @@ __launch_bounds__(kDmtpHeadDim) __global__
         }
         m_max       = warp_max(m_max);
         float l_tot = 0.0f;
-        for (int s = t; s < splits; s += 32) {
-            const float* p = base + static_cast<std::int64_t>(s) * kDmtpSplitStride;
-            const float ls = p[kDmtpHeadDim + 1];
-            const float w  = ls > 0.0f ? __expf(p[kDmtpHeadDim] - m_max) : 0.0f;
-            weight[s]      = w;
-            l_tot          = fmaf(ls, w, l_tot);
+        int live_base = 0;
+        for (int s0 = 0; s0 < splits; s0 += 32) {
+            const int s = s0 + t;
+            float ls = 0.0f;
+            float w  = 0.0f;
+            if (s < splits) {
+                const float* p = base + static_cast<std::int64_t>(s) * kDmtpSplitStride;
+                ls = p[kDmtpHeadDim + 1];
+                if (ls > 0.0f) {
+                    w = __expf(p[kDmtpHeadDim] - m_max);
+                    l_tot = fmaf(ls, w, l_tot);
+                }
+            }
+            const bool live = w != 0.0f;
+            const unsigned mask = __ballot_sync(0xffffffffu, live);
+            if (live) {
+                const int pos = live_base + __popc(mask & ((1u << t) - 1u));
+                active_splits[pos] = s;
+                weight[pos]        = w;
+            }
+            live_base += __popc(mask);
         }
         l_tot = warp_sum(l_tot);
-        if (t == 0) inv_total = 1.0f / l_tot;
+        if (t == 0) {
+            n_active  = live_base;
+            inv_total = 1.0f / l_tot;
+        }
     }
     __syncthreads();
     float acc = 0.0f;
-    for (int s = 0; s < splits; ++s) {
-        const float w = weight[s];
-        if (w != 0.0f) acc = fmaf(base[static_cast<std::int64_t>(s) * kDmtpSplitStride + t], w, acc);
+    const int na = n_active;
+    for (int i = 0; i < na; ++i) {
+        acc = fmaf(base[static_cast<std::int64_t>(active_splits[i]) * kDmtpSplitStride + t], weight[i], acc);
     }
     const float a    = bf16_round(acc * inv_total);
     const float gate = __bfloat162float(

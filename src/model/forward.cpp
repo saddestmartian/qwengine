@@ -83,6 +83,7 @@ cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
     return fork_aux_stream(s);
 }
 
+void Forward::join_aux_stream(cudaStream_t s) { join_aux(s); }
 void Forward::join_aux(cudaStream_t s) {
     check(cudaEventRecord(aux_join_, ctx_.aux_stream), "aux join");
     check(cudaStreamWaitEvent(s, aux_join_, 0), "aux join wait");
@@ -554,7 +555,8 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     }
 }
 
-void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s) {
+void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s,
+                                      bool join_aux_before_moe) {
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
     const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
@@ -566,6 +568,7 @@ void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStre
                      ws.attn_ws_bytes, ws.attn, s);
     dense(ws.attn, 1, w.o, k::linear_gr_write(x_inout, ws.inj), s);
     gr_read(m.mlp_gr, x_inout, 1, s);
+    if (join_aux_before_moe) join_aux(s);
     moe(m.moe, -1, x_inout, io, s);
 }
 
@@ -757,7 +760,7 @@ void Forward::dmtp_capture_final_tap(const __nv_bfloat16* mix, int32_t T, cudaSt
 
 void Forward::dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
                                        const int32_t* valid_count_dev, int32_t pos0_host,
-                                       cudaStream_t s) {
+                                       cudaStream_t s, bool skip_swa) {
     if (!ctx_.dmtp || !ctx_.dmtp->loaded()) throw std::logic_error("dmtp_context_materialize: no DMTP");
     if (T <= 0) return;
     Workspace& ws         = *ctx_.ws;
@@ -767,6 +770,7 @@ void Forward::dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
     k::rmsnorm_bf16(ws.dflash_ctx, T, k::kDmtpHidden, dm.hidden_norm().data, ws.dmtp_ctx_n, s);
     for (int32_t l = 0; l < k::kDmtpLayers; ++l) {
         const bool ring   = l + 1 < k::kDmtpLayers;
+        if (ring && skip_swa) continue;
         // A prefill chunk writes only its last 2048 rows into a ring (no two rows share a slot).
         const int32_t row0 = ring && !pos0_dev ? std::max<int32_t>(0, T - k::kDmtpRing) : 0;
         dense(ws.dmtp_ctx_n + std::size_t(row0) * k::kDmtpHidden, T - row0, dm.layer(l).kv,
