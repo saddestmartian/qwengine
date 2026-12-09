@@ -197,54 +197,40 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         constexpr int kChainMask = Schedule::kAccumulatorChains - 1;
         if constexpr (H64 && Schedule::kActivationAccess == Fp8SimtActivationAccess::TokenPacked &&
                       Schedule::kValuesPerLane >= 16 && kTile >= 8) {
-            // H64 with T>=8, VPL=16: rotate ONE row's 16 decoded int8 weights at a time (only 16
-            // regs!) so activations stay streamed in 8-elem chunks without register pressure.
-            constexpr int kActChunks = Schedule::kValuesPerLane / 8;
-            float w_rot[kRows][Schedule::kValuesPerLane];
+            // Token-streamed in-register H64 for T>=8, VPL=16: rotate one token's 16 BF16
+            // activations at a time (only 16 temp regs, zero w_rot spill) and round back to BF16
+            // for bit-exact parity with launch_h64_bf16 + a16_int8 across all T=1..8.
 #pragma unroll
-            for (int local_row = 0; local_row < kRows; ++local_row) {
+            for (int local_token = 0; local_token < kTile; ++local_token) {
+                const int token = token0 + local_token;
+                if (token >= ActiveTokens) { continue; }
+                const auto act = load_fp8_activation_pack<Schedule::kValuesPerLane>(
+                    activations +
+                    static_cast<std::int64_t>(min(token, live_tokens - 1)) * Geometry::kInputRows +
+                    value_begin);
+                float xf[Schedule::kValuesPerLane];
 #pragma unroll
                 for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
-                    const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
-                    const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-                    const float2 wf            = decode_s8x2(packed);
-                    w_rot[local_row][2 * pair]     = wf.x;
-                    w_rot[local_row][2 * pair + 1] = wf.y;
+                    const float2 f   = bf16x2_bits_to_float2(act.words[pair]);
+                    xf[2 * pair]     = f.x;
+                    xf[2 * pair + 1] = f.y;
                 }
-                h64_inplace<Schedule::kValuesPerLane>(w_rot[local_row], lane);
-            }
+                h64_inplace<Schedule::kValuesPerLane>(xf, lane);
 #pragma unroll
-            for (int act_chunk = 0; act_chunk < kActChunks; ++act_chunk) {
-                Fp8ActivationPack<8> activation[kTile];
+                for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
+                    const float2 value =
+                        bf16x2_bits_to_float2(pack_bf16x2(xf[2 * pair], xf[2 * pair + 1]));
 #pragma unroll
-                for (int local_token = 0; local_token < kTile; ++local_token) {
-                    const int token = token0 + local_token;
-                    if (token < ActiveTokens) {
-                        activation[local_token] = load_fp8_activation_pack<8>(
-                            activations +
-                            static_cast<std::int64_t>(min(token, live_tokens - 1)) *
-                                Geometry::kInputRows +
-                            value_begin + act_chunk * 8);
-                    }
-                }
-#pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                    const int pair = act_chunk * 4 + sub;
-#pragma unroll
-                    for (int local_token = 0; local_token < kTile; ++local_token) {
-                        if (token0 + local_token >= ActiveTokens) { continue; }
-                        const float2 value =
-                            bf16x2_bits_to_float2(activation[local_token].words[sub]);
-#pragma unroll
-                        for (int local_row = 0; local_row < kRows; ++local_row) {
-                            accumulators[local_row][local_token][(2 * pair) & kChainMask] =
-                                fmaf(w_rot[local_row][2 * pair], value.x,
-                                     accumulators[local_row][local_token][(2 * pair) & kChainMask]);
-                            accumulators[local_row][local_token][(2 * pair + 1) & kChainMask] =
-                                fmaf(w_rot[local_row][2 * pair + 1], value.y,
-                                     accumulators[local_row][local_token]
-                                                 [(2 * pair + 1) & kChainMask]);
-                        }
+                    for (int local_row = 0; local_row < kRows; ++local_row) {
+                        const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
+                        const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                        const float2 w             = Int8 ? decode_s8x2(packed) : decode_fp8_e4m3x2(packed);
+                        accumulators[local_row][local_token][(2 * pair) & kChainMask] =
+                            fmaf(w.x, value.x,
+                                 accumulators[local_row][local_token][(2 * pair) & kChainMask]);
+                        accumulators[local_row][local_token][(2 * pair + 1) & kChainMask] =
+                            fmaf(w.y, value.y,
+                                 accumulators[local_row][local_token][(2 * pair + 1) & kChainMask]);
                     }
                 }
             }

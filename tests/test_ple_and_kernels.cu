@@ -604,6 +604,7 @@ void test_int8_h64_all_paths() {
         }
     }
 
+    std::vector<__nv_bfloat16> h_t4;
     for (int T : {1, 4, 8, 16, 512}) {
         const auto path = (T == 512) ? Fp8LinearPath::A8 : Fp8LinearPath::Auto;
         linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
@@ -613,6 +614,15 @@ void test_int8_h64_all_paths() {
         std::vector<__nv_bfloat16> h_got(std::size_t(chk_t) * N);
         CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.p, h_got.size() * 2, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (T == 4) {
+            h_t4 = h_got;
+        } else if (T == 8) {
+            float max_parity = 0.0f;
+            for (std::size_t i = 0; i < h_t4.size(); ++i) {
+                max_parity = std::max(max_parity, std::abs(__bfloat162float(h_got[i]) - __bfloat162float(h_t4[i])));
+            }
+            require(max_parity == 0.0f, "int8_h64 T=4 vs T=8 must be bit-exact");
+        }
         double esq = 0.0, rsq = 0.0;
         for (int t = 0; t < chk_t; ++t) {
             for (int n = 0; n < 64; ++n) {
