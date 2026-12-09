@@ -159,7 +159,7 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
                        }()) {
                 shape.a16_int8_h64(call);
             } else {
-                // Rare 9 <= T < 256 (or forced A16 at large T): rotate x into scratch in chunks, then run a16_int8.
+                // 3 <= T < 256 (above INREG_MAX_T, or forced A16 at large T): rotate x into scratch in chunks, then run a16_int8.
                 const std::size_t row_bytes = static_cast<std::size_t>(weight.k) * sizeof(__nv_bfloat16);
                 const std::int32_t max_chunk =
                     workspace != nullptr ? static_cast<std::int32_t>(workspace_bytes / row_bytes) : 0;
